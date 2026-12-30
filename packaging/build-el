@@ -1,0 +1,17 @@
+#!/bin/sh
+# Build the kata-cephfs RPM. Usage: build-el EL-VERSION CEPH-RELEASE ARCH OUTDIR
+# such as: build-el 10 tentacle amd64 out
+set -e
+here=$(cd "$(dirname "$0")/.." && pwd)
+version=$(awk '/^Version:/ {print $2}' "$here/packaging/el/kata-cephfs.spec")
+mkdir -p "$4" && out=$(cd "$4" && pwd)
+exec docker run --rm --platform "linux/$3" -v "$here":/work:ro -v "$out":/out \
+  -v "kata-cephfs-rpm-$1-$3":/cache almalinux:"$1" bash -ec "
+dnf -q -y install epel-release dnf-plugins-core centos-release-ceph-$2 >/dev/null
+crb enable >/dev/null
+dnf -q -y install rpm-build tar cargo rust gcc clang-devel libcephfs-devel libseccomp-devel libcap-ng-devel systemd-rpm-macros >/dev/null
+mkdir -p /b
+tar czf /b/kata-cephfs-$version.tar.gz -C /work --exclude ./target --exclude ./out --exclude ./.git --transform 's,^\\.,kata-cephfs-$version,' .
+export CARGO_HOME=/cache/cargo CARGO_TARGET_DIR=/cache/target
+mkdir -p /cache/target
+rpmbuild -bb --define '_sourcedir /b' --define '_rpmdir /out' --define '_builddir /cache/build' /work/packaging/el/kata-cephfs.spec"

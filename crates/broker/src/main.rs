@@ -1,0 +1,403 @@
+//! Holds one job's CephFS mount and Ceph key.
+//!
+//! Identity and root come from the command line, given by whoever starts the
+//! job. The peer on the socket can only name nodes it was handed.
+
+mod ceph;
+mod confine;
+mod serve;
+
+use cephfs_proto::{sock, Hello, Request, LANE_BUF, MAX_LANES, MAX_MSG, SOCKET_NAME, VERSION};
+use clap::Parser;
+use std::ffi::CString;
+use std::io::{self, Error, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixDatagram;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use std::{mem, process, ptr, thread};
+
+type Fallible<T> = Result<T, String>;
+
+#[derive(Parser)]
+#[command(version, about = "Serve one job's CephFS directory to virtiofsd-ceph")]
+struct Opt {
+    /// Placeholder directory; the socket is created inside it
+    #[arg(long)]
+    placeholder: PathBuf,
+    /// User ID every operation runs as
+    #[arg(long)]
+    uid: u32,
+    /// Group ID every operation runs as
+    #[arg(long)]
+    gid: u32,
+    /// Supplementary group IDs
+    #[arg(long, value_delimiter = ',')]
+    groups: Vec<u32>,
+    /// CephFS directory to serve
+    #[arg(long)]
+    root: String,
+    /// Refuse all changes
+    #[arg(long)]
+    read_only: bool,
+
+    /// Ceph client name, without the "client." prefix
+    #[arg(long)]
+    id: String,
+    /// Keyring holding that client's key
+    #[arg(long)]
+    keyring: PathBuf,
+    #[arg(long, default_value = "/etc/ceph/ceph.conf")]
+    conf: String,
+    /// CephFS filesystem name
+    #[arg(long)]
+    fs: Option<String>,
+    /// Extra Ceph client option, as name=value
+    #[arg(long = "ceph-option")]
+    ceph_options: Vec<String>,
+
+    /// Unprivileged user ID the broker itself runs as; must not be the job's
+    #[arg(long)]
+    run_as_uid: u32,
+    #[arg(long)]
+    run_as_gid: u32,
+    /// User ID the router must have
+    #[arg(long, default_value_t = 0)]
+    peer_uid: u32,
+
+    /// Seconds to wait for the router before giving up; 0 waits forever
+    #[arg(long, default_value_t = 600)]
+    connect_timeout: u64,
+
+    /// Requests served at once
+    #[arg(long, default_value_t = 16)]
+    lanes: usize,
+    /// How long the guest may cache names and attributes
+    #[arg(long, default_value_t = 1000)]
+    cache_timeout_ms: u32,
+    /// Bypass the guest page cache
+    #[arg(long)]
+    direct_io: bool,
+    #[arg(long, default_value_t = 1_000_000)]
+    max_nodes: usize,
+    #[arg(long, default_value_t = 65_536)]
+    max_handles: usize,
+}
+
+fn read_key(path: &Path, id: &str) -> Fallible<String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    parse_key(&text, id).ok_or_else(|| format!("no key for client.{id} in {}", path.display()))
+}
+
+fn parse_key(text: &str, id: &str) -> Option<String> {
+    let section = format!("[client.{id}]");
+    let mut inside = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            inside = line == section;
+        } else if inside {
+            if let Some((name, value)) = line.split_once('=') {
+                if name.trim() == "key" {
+                    return Some(value.trim().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Bind, but do not listen yet: connections are refused until the mount works.
+fn bind(dir: &Path) -> Fallible<OwnedFd> {
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let me = unsafe { libc::geteuid() };
+    if !meta.is_dir() || meta.uid() != me || meta.mode() & 0o022 != 0 {
+        return Err(format!("{} must be a directory only we can write to", dir.display()));
+    }
+    let path = dir.join(SOCKET_NAME);
+    let _ = std::fs::remove_file(&path);
+    let bound = (|| {
+        let fd = sock::seqpacket()?;
+        let (addr, len) = sock::address(path.as_os_str().as_bytes())?;
+        let old = unsafe { libc::umask(0o177) };
+        let ret = unsafe { libc::bind(fd.as_raw_fd(), (&addr as *const libc::sockaddr_un).cast(), len) };
+        let e = Error::last_os_error();
+        unsafe { libc::umask(old) };
+        if ret < 0 {
+            return Err(e);
+        }
+        Ok(fd)
+    })();
+    bound.map_err(|e: Error| format!("cannot bind {}: {e}", path.display()))
+}
+
+fn accept(
+    listener: &OwnedFd,
+    signals: &OwnedFd,
+    peer_uid: u32,
+    timeout: Option<Duration>,
+) -> io::Result<Option<OwnedFd>> {
+    // One deadline, however many strangers connect meanwhile.
+    let deadline = timeout.map(|t| Instant::now() + t);
+    loop {
+        if !wait(listener, signals, deadline)? {
+            return Ok(None);
+        }
+        let fd = unsafe {
+            libc::accept4(listener.as_raw_fd(), ptr::null_mut(), ptr::null_mut(), libc::SOCK_CLOEXEC)
+        };
+        if fd < 0 {
+            return Err(Error::last_os_error());
+        }
+        let conn = unsafe { OwnedFd::from_raw_fd(fd) };
+        let mut cred: libc::ucred = unsafe { mem::zeroed() };
+        let mut len = mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let ret = unsafe {
+            let cred = (&mut cred as *mut libc::ucred).cast();
+            libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, cred, &mut len)
+        };
+        if ret < 0 {
+            return Err(Error::last_os_error());
+        }
+        if cred.uid == peer_uid {
+            return Ok(Some(conn));
+        }
+        eprintln!("cephfs-broker: refused a connection from uid {}", cred.uid);
+    }
+}
+
+/// Wait for `fd`; false if told to stop first.
+fn wait(fd: &OwnedFd, signals: &OwnedFd, deadline: Option<Instant>) -> io::Result<bool> {
+    let poll = |fd: &OwnedFd| libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    let mut fds = [poll(fd), poll(signals)];
+    loop {
+        let ms = match deadline {
+            None => -1,
+            // Rounded up, so that a short remainder does not spin.
+            Some(d) => (d.saturating_duration_since(Instant::now()).as_millis() + 1).min(60_000) as i32,
+        };
+        match unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) } {
+            0 if deadline.is_some_and(|d| Instant::now() >= d) => {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            0 => {}
+            n if n > 0 => return Ok(fds[1].revents == 0),
+            _ => {
+                let e = Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+/// Block SIGTERM and SIGINT in every thread and receive them here instead.
+fn signals() -> io::Result<OwnedFd> {
+    unsafe {
+        let mut set: libc::sigset_t = mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::sigprocmask(libc::SIG_BLOCK, &set, ptr::null_mut());
+        match libc::signalfd(-1, &set, libc::SFD_CLOEXEC) {
+            fd if fd < 0 => Err(Error::last_os_error()),
+            fd => Ok(OwnedFd::from_raw_fd(fd)),
+        }
+    }
+}
+
+/// Memory shared with the router. Sealed, so the router cannot shrink it and
+/// make our accesses fault.
+fn shared(len: usize) -> io::Result<(OwnedFd, *mut u8)> {
+    let name = CString::new("cephfs-broker").unwrap();
+    unsafe {
+        let fd = libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING);
+        if fd < 0 {
+            return Err(Error::last_os_error());
+        }
+        let fd = OwnedFd::from_raw_fd(fd);
+        let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+        if libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) < 0
+            || libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) < 0
+        {
+            return Err(Error::last_os_error());
+        }
+        let prot = libc::PROT_READ | libc::PROT_WRITE;
+        let map = libc::mmap(ptr::null_mut(), len, prot, libc::MAP_SHARED, fd.as_raw_fd(), 0);
+        if map == libc::MAP_FAILED {
+            return Err(Error::last_os_error());
+        }
+        Ok((fd, map.cast()))
+    }
+}
+
+fn lane(broker: &serve::Broker, sock: &OwnedFd, buf: serve::Buf) {
+    let mut msg = vec![0; MAX_MSG];
+    loop {
+        match sock::recv::<Request>(sock, &mut msg, false) {
+            Ok(Some((req, _))) => {
+                if let Err(e) = sock::send(sock, &broker.handle(req, &buf), &[]) {
+                    if e.raw_os_error() != Some(libc::EPIPE) {
+                        eprintln!("cephfs-broker: cannot reply: {e}");
+                    }
+                    return;
+                }
+            }
+            Ok(None) => return,
+            Err(e) => {
+                eprintln!("cephfs-broker: dropping lane: {e}");
+                return;
+            }
+        }
+    }
+}
+
+fn run(opt: Opt) -> Fallible<()> {
+    if opt.uid == 0 || opt.gid == 0 || opt.groups.contains(&0) {
+        return Err("refusing to serve files as root".into());
+    }
+    // To libcephfs, -1 means "whoever this process is".
+    if opt.uid == u32::MAX || opt.gid == u32::MAX || opt.groups.contains(&u32::MAX) {
+        return Err("invalid user or group ID".into());
+    }
+    if opt.run_as_uid == 0 || opt.run_as_gid == 0 || opt.run_as_uid == opt.uid {
+        return Err("--run-as-uid must be neither root nor the job's user".into());
+    }
+    if opt.lanes == 0 || opt.lanes > MAX_LANES {
+        return Err(format!("--lanes must be between 1 and {MAX_LANES}"));
+    }
+    if !opt.root.starts_with('/') || opt.root.split('/').any(|p| p == "..") {
+        return Err("--root must be an absolute path without \"..\"".into());
+    }
+
+    // Privileged work first, while there is only one thread.
+    let key = read_key(&opt.keyring, &opt.id)?;
+    let listener = bind(&opt.placeholder)?;
+    let signals = signals().map_err(|e| format!("cannot set up signals: {e}"))?;
+    confine::drop_privileges(opt.run_as_uid, opt.run_as_gid)
+        .map_err(|e| format!("cannot drop privileges: {e}"))?;
+
+    let ceph = |what: &str| {
+        let what = what.to_string();
+        move |e: Error| format!("{what}: {e}")
+    };
+    let setup = ceph::Setup::new(&opt.id, Some(&opt.conf)).map_err(ceph("cannot set up Ceph client"))?;
+    for option in &opt.ceph_options {
+        let (k, v) = option.split_once('=').ok_or(format!("bad --ceph-option {option}"))?;
+        setup.set(k, v).map_err(ceph(option))?;
+    }
+    // Set last: the job's isolation rests on the client checking permissions.
+    for (k, v) in [
+        ("key", key.as_str()),
+        ("client_permissions", "true"),
+        ("fuse_default_permissions", "false"),
+        ("admin_socket", ""),
+        ("log_file", ""),
+        ("log_to_stderr", "true"),
+    ] {
+        setup.set(k, v).map_err(ceph(k))?;
+    }
+    drop(key);
+    let mount = setup
+        .mount(opt.fs.as_deref(), &opt.root, opt.uid, opt.gid, &opt.groups)
+        .map_err(ceph("cannot mount CephFS"))?;
+    let limits = serve::Limits { nodes: opt.max_nodes, handles: opt.max_handles };
+    let broker = Arc::new(
+        serve::Broker::new(mount, opt.read_only, limits).map_err(ceph("cannot open the root directory"))?,
+    );
+
+    let io = |e: Error| e.to_string();
+    if unsafe { libc::listen(listener.as_raw_fd(), 1) } < 0 {
+        return Err(io(Error::last_os_error()));
+    }
+    println!("READY");
+    let _ = io::stdout().flush();
+    notify("READY=1");
+
+    let timeout = (opt.connect_timeout > 0).then(|| Duration::from_secs(opt.connect_timeout));
+    let control = match accept(&listener, &signals, opt.peer_uid, timeout) {
+        Ok(Some(control)) => control,
+        Ok(None) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+            return Err(format!("no router connected within {} seconds", opt.connect_timeout));
+        }
+        Err(e) => return Err(io(e)),
+    };
+    // One router per broker.
+    drop(listener);
+
+    let (mut ours, mut theirs, mut bufs) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..opt.lanes {
+        let (a, b) = sock::pair().map_err(io)?;
+        let (memfd, buf) = shared(LANE_BUF).map_err(io)?;
+        ours.push(Arc::new(a));
+        bufs.push(buf);
+        theirs.extend([b, memfd]);
+    }
+    let hello = Hello {
+        version: VERSION,
+        lanes: opt.lanes as u32,
+        cache_timeout_ms: opt.cache_timeout_ms,
+        direct_io: opt.direct_io,
+    };
+    let fds: Vec<_> = theirs.iter().map(AsRawFd::as_raw_fd).collect();
+    sock::send(&control, &hello, &fds).map_err(io)?;
+    drop(theirs);
+
+    let threads: Vec<_> = ours
+        .iter()
+        .zip(bufs)
+        .map(|(sock, buf)| {
+            let (broker, sock, buf) = (broker.clone(), sock.clone(), serve::Buf(buf));
+            thread::spawn(move || {
+                lane(&broker, &sock, buf);
+                // Others hold this socket too, so dropping it is not enough to
+                // tell the router that the lane is gone.
+                unsafe { libc::shutdown(sock.as_raw_fd(), libc::SHUT_RDWR) };
+            })
+        })
+        .collect();
+
+    // The router never writes here, so any event means it has gone.
+    wait(&control, &signals, None).map_err(io)?;
+    for sock in &ours {
+        unsafe { libc::shutdown(sock.as_raw_fd(), libc::SHUT_RDWR) };
+    }
+    for t in threads {
+        let _ = t.join();
+    }
+    // Closes files, flushes and unmounts.
+    drop(broker);
+    Ok(())
+}
+
+/// Tell systemd, if it started us.
+fn notify(message: &str) {
+    if let (Some(path), Ok(sock)) = (std::env::var_os("NOTIFY_SOCKET"), UnixDatagram::unbound()) {
+        let _ = sock.send_to(message.as_bytes(), Path::new(&path));
+    }
+}
+
+fn main() {
+    if let Err(e) = run(Opt::parse()) {
+        notify(&format!("STATUS={}", e.replace('\n', " ")));
+        eprintln!("cephfs-broker: {e}");
+        process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_key;
+
+    #[test]
+    fn finds_the_right_key() {
+        let text = "[client.a]\n\tkey = AAA==\n[client.b]\n key=BBB==\n caps mds = \"allow\"\n";
+        assert_eq!(parse_key(text, "a").as_deref(), Some("AAA=="));
+        assert_eq!(parse_key(text, "b").as_deref(), Some("BBB=="));
+        assert_eq!(parse_key(text, "c"), None);
+    }
+}

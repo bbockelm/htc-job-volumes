@@ -1,0 +1,51 @@
+#!/bin/sh
+# Start a throwaway one-node Ceph cluster with a CephFS filesystem "cephfs".
+set -e
+fsid=$(uuidgen); ip=$(hostname -i | cut -d" " -f1)
+mkdir -p /etc/ceph /var/lib/ceph/mon/ceph-a /var/lib/ceph/mgr/ceph-x /var/lib/ceph/osd/ceph-0 /var/lib/ceph/mds/ceph-a /run/ceph
+cat > /etc/ceph/ceph.conf <<CONF
+[global]
+fsid = $fsid
+mon_host = [v2:$ip:3300,v1:$ip:6789]
+public_addr = $ip
+auth_allow_insecure_global_id_reclaim = false
+osd_pool_default_size = 1
+osd_pool_default_min_size = 1
+osd_crush_chooseleaf_type = 0
+mon_allow_pool_size_one = true
+osd_objectstore = memstore
+memstore_device_bytes = 3221225472
+mon_data_avail_warn = 1
+mon_data_avail_crit = 1
+[mon]
+debug_mon = 0
+CONF
+key=/tmp/mon.keyring
+{
+ceph-authtool --create-keyring $key --gen-key -n mon. --cap mon 'allow *'
+ceph-authtool --create-keyring /etc/ceph/ceph.client.admin.keyring --gen-key -n client.admin \
+  --cap mon 'allow *' --cap osd 'allow *' --cap mds 'allow *' --cap mgr 'allow *'
+ceph-authtool $key --import-keyring /etc/ceph/ceph.client.admin.keyring
+monmaptool --create --addv a "[v2:$ip:3300,v1:$ip:6789]" --fsid "$fsid" /tmp/monmap
+ceph-mon --mkfs -i a --monmap /tmp/monmap --keyring $key
+ceph-mon -i a
+ceph auth get-or-create mgr.x mon 'allow profile mgr' osd 'allow *' mds 'allow *' -o /var/lib/ceph/mgr/ceph-x/keyring
+ceph-mgr -i x
+osd=$(uuidgen); ceph osd new "$osd" 0
+ceph auth get-or-create osd.0 mon 'allow profile osd' mgr 'allow profile osd' osd 'allow *' -o /var/lib/ceph/osd/ceph-0/keyring
+ceph-osd -i 0 --mkfs --osd-uuid "$osd"
+ceph-osd -i 0
+ceph osd crush add osd.0 1.0 host=node root=default
+ceph auth get-or-create mds.a mon 'allow profile mds' mgr 'allow profile mds' osd 'allow *' mds 'allow *' -o /var/lib/ceph/mds/ceph-a/keyring
+ceph-mds -i a
+ceph osd pool create meta 8
+ceph osd pool create data 8
+ceph fs new cephfs meta data
+# Tests kill a client; this bounds how long the others then wait.
+ceph fs set cephfs session_timeout 30
+} > /tmp/ceph-start.log 2>&1 || { tail -20 /tmp/ceph-start.log; exit 1; }
+i=0
+until ceph mds stat 2>/dev/null | grep -q up:active; do
+  i=$((i+1)); [ $i -lt 40 ] || { ceph -s; tail -30 /var/log/ceph/ceph-osd.0.log; exit 1; }
+  sleep 0.5
+done

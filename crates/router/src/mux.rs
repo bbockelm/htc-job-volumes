@@ -1,0 +1,812 @@
+//! Sends requests to the passthrough filesystem or to a CephFS broker.
+//!
+//! A directory near the top of the share that holds a broker's socket is
+//! replaced by that broker's CephFS tree. The guest never sees the directory
+//! itself. Ids from CephFS have the top bit set, then 15 bits of mount index,
+//! then the broker's own id.
+
+use cephfs_proto::client::{read_offset, Client};
+use cephfs_proto::{self as proto, sock, Reply, Request, SOCKET_NAME};
+use log::{error, info};
+use std::collections::HashMap;
+use std::ffi::{CStr, CString, OsStr};
+use std::fs::{File, OpenOptions as FileOptions};
+use std::io::{Error, Result};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+use std::time::Duration;
+use virtiofsd::filename::{FileName, LookupName};
+use virtiofsd::filesystem::*;
+use virtiofsd::fuse;
+use virtiofsd::soft_idmap::Id;
+
+const CEPH: u64 = 1 << 63;
+const INDEX_SHIFT: u32 = 48;
+const LOCAL: u64 = (1 << INDEX_SHIFT) - 1;
+const MAX_MOUNTS: usize = 1 << 15;
+/// Kata puts volumes one level below the share, or two with runtime-rs.
+const MAX_DEPTH: usize = 2;
+
+struct Ceph {
+    client: Client,
+    /// Identifies the socket, so a new broker at the same path is noticed.
+    socket: (u64, u64),
+    tag: u64,
+    timeout: Duration,
+}
+
+struct Shallow {
+    path: PathBuf,
+    depth: usize,
+    refs: u64,
+}
+
+pub struct Mux<F> {
+    inner: F,
+    root: PathBuf,
+    read_only: bool,
+    announce: bool,
+    /// Without this, xattr calls get ENOSYS everywhere. The guest then stops
+    /// asking for security.capability before every write, but it does so for the
+    /// whole device, so CephFS cannot differ from the other mounts.
+    xattr: bool,
+    submounts: AtomicBool,
+    mounts: RwLock<Vec<Arc<Ceph>>>,
+    /// Passthrough directories whose children may be placeholders.
+    shallow: Mutex<HashMap<u64, Shallow>>,
+}
+
+pub enum Entries<I> {
+    Inner(I),
+    Ceph(std::vec::IntoIter<(CString, proto::Dirent)>, Option<(CString, proto::Dirent)>),
+}
+
+impl<I: DirectoryIterator> DirectoryIterator for Entries<I> {
+    fn next(&mut self) -> Option<DirEntry<'_>> {
+        match self {
+            Entries::Inner(i) => i.next(),
+            Entries::Ceph(rest, current) => {
+                *current = rest.next();
+                current.as_ref().map(|(name, d)| DirEntry {
+                    ino: d.ino,
+                    offset: d.off,
+                    type_: d.kind,
+                    name,
+                })
+            }
+        }
+    }
+}
+
+fn err<T>(errno: i32) -> Result<T> {
+    Err(Error::from_raw_os_error(errno))
+}
+
+fn unexpected<T>() -> Result<T> {
+    error!("unexpected reply from CephFS broker");
+    err(libc::EIO)
+}
+
+fn is_ceph(id: u64) -> bool {
+    id & CEPH != 0
+}
+
+fn index(id: u64) -> usize {
+    ((id & !CEPH) >> INDEX_SHIFT) as usize
+}
+
+fn bytes(name: &CStr) -> Vec<u8> {
+    name.to_bytes().to_vec()
+}
+
+/// The socket's identity if `dir` is a placeholder prepared by the host.
+fn find_socket(dir: &Path) -> Option<(u64, u64)> {
+    let sock = std::fs::symlink_metadata(dir.join(SOCKET_NAME)).ok()?;
+    let meta = std::fs::symlink_metadata(dir).ok()?;
+    let me = unsafe { libc::geteuid() };
+    let ours = |uid| uid == 0 || uid == me;
+    // A job can create sockets in its own directories; it cannot create one in
+    // a directory that only root can write to.
+    let trusted = meta.is_dir() && ours(meta.uid()) && meta.mode() & 0o022 == 0 && ours(sock.uid());
+    (trusted && sock.file_type().is_socket()).then(|| (sock.dev(), sock.ino()))
+}
+
+/// Connect through the directory itself. Kata's paths are too long for a
+/// socket address, so this needs a working directory, on a thread of its own.
+fn connect(dir: &Path) -> Result<Client> {
+    let dir: File = FileOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)?;
+    let work = move || -> Result<Client> {
+        if unsafe { libc::unshare(libc::CLONE_FS) } < 0 || unsafe { libc::fchdir(dir.as_raw_fd()) } < 0 {
+            return Err(Error::last_os_error());
+        }
+        Client::new(sock::connect(SOCKET_NAME.as_bytes())?)
+    };
+    thread::Builder::new().spawn(work)?.join().unwrap_or_else(|_| err(libc::EIO))
+}
+
+impl Ceph {
+    fn id(&self, local: u64) -> Result<u64> {
+        if local & !LOCAL != 0 {
+            return unexpected();
+        }
+        Ok(self.tag | local)
+    }
+
+    fn attr(&self, a: proto::Attr) -> fuse::Attr {
+        fuse::Attr {
+            ino: a.ino,
+            size: a.size,
+            blocks: a.blocks,
+            atime: a.atime.sec as u64,
+            mtime: a.mtime.sec as u64,
+            ctime: a.ctime.sec as u64,
+            atimensec: a.atime.nsec,
+            mtimensec: a.mtime.nsec,
+            ctimensec: a.ctime.nsec,
+            mode: a.mode,
+            nlink: a.nlink,
+            uid: a.uid.into(),
+            gid: a.gid.into(),
+            rdev: a.rdev,
+            blksize: a.blksize,
+            flags: 0,
+        }
+    }
+
+    fn make_entry(&self, node: u64, attr: proto::Attr) -> Result<Entry> {
+        Ok(Entry {
+            inode: self.id(node)?,
+            generation: 0,
+            attr: self.attr(attr),
+            attr_timeout: self.timeout,
+            entry_timeout: self.timeout,
+        })
+    }
+
+    fn entry(&self, req: Request) -> Result<Entry> {
+        match self.client.call(&req)? {
+            Reply::Entry { node, attr } => self.make_entry(node, attr),
+            _ => unexpected(),
+        }
+    }
+
+    fn ok(&self, req: Request) -> Result<()> {
+        match self.client.call(&req)? {
+            Reply::Ok => Ok(()),
+            _ => unexpected(),
+        }
+    }
+
+    fn get_attr(&self, req: Request) -> Result<(fuse::Attr, Duration)> {
+        match self.client.call(&req)? {
+            Reply::Attr(a) => Ok((self.attr(a), self.timeout)),
+            _ => unexpected(),
+        }
+    }
+
+    fn handle(&self, req: Request) -> Result<u64> {
+        match self.client.call(&req)? {
+            Reply::Handle(h) => self.id(h),
+            _ => unexpected(),
+        }
+    }
+
+    fn open_options(&self) -> OpenOptions {
+        if self.client.hello.direct_io {
+            OpenOptions::DIRECT_IO
+        } else {
+            OpenOptions::empty()
+        }
+    }
+}
+
+impl<F: FileSystem<Inode = u64, Handle = u64>> Mux<F> {
+    pub fn new(inner: F, root: PathBuf, read_only: bool, announce: bool, xattr: bool) -> Self {
+        Mux {
+            inner,
+            root,
+            read_only,
+            announce,
+            xattr,
+            submounts: AtomicBool::new(false),
+            mounts: RwLock::default(),
+            shallow: Mutex::default(),
+        }
+    }
+
+    fn ceph(&self, id: u64) -> Result<Arc<Ceph>> {
+        match self.mounts.read().unwrap().get(index(id)) {
+            Some(m) => Ok(m.clone()),
+            None => err(libc::ESTALE),
+        }
+    }
+
+    /// As `ceph`, for requests that change something.
+    fn ceph_mut(&self, id: u64) -> Result<Arc<Ceph>> {
+        if self.read_only {
+            return err(libc::EROFS);
+        }
+        self.ceph(id)
+    }
+
+    /// The mount two ids share, or EXDEV.
+    fn same(&self, a: u64, b: u64) -> Result<Arc<Ceph>> {
+        if !is_ceph(a) || !is_ceph(b) || index(a) != index(b) {
+            return err(libc::EXDEV);
+        }
+        self.ceph_mut(a)
+    }
+
+    fn xattr_enabled(&self) -> Result<()> {
+        if self.xattr {
+            Ok(())
+        } else {
+            err(libc::ENOSYS)
+        }
+    }
+
+    fn reset(&self) {
+        self.shallow.lock().unwrap().clear();
+        for m in self.mounts.read().unwrap().iter() {
+            // A broker that has gone has nothing left to reset.
+            let _ = m.client.call(&Request::Reset);
+        }
+    }
+
+    fn attach(&self, dir: &Path, socket: (u64, u64)) -> Result<Arc<Ceph>> {
+        let mut mounts = self.mounts.write().unwrap();
+        if let Some(m) = mounts.iter().find(|m| m.socket == socket) {
+            return Ok(m.clone());
+        }
+        if mounts.len() >= MAX_MOUNTS {
+            return err(libc::ENFILE);
+        }
+        let client = connect(dir).map_err(|e| {
+            error!("cannot reach the CephFS broker in {}: {e}", dir.display());
+            Error::from_raw_os_error(libc::EIO)
+        })?;
+        info!("serving CephFS at {}", dir.display());
+        let timeout = Duration::from_millis(client.hello.cache_timeout_ms.into());
+        let tag = CEPH | (mounts.len() as u64) << INDEX_SHIFT;
+        let mount = Arc::new(Ceph { client, socket, tag, timeout });
+        mounts.push(mount.clone());
+        Ok(mount)
+    }
+
+    fn lookup_inner(&self, ctx: Context, parent: u64, name: LookupName<'_>) -> Result<Entry> {
+        let component = OsStr::from_bytes(name.to_bytes()).to_owned();
+        let special = name.is_dot() || name.is_dotdot();
+        let entry = self.inner.lookup(ctx, parent, name)?;
+        if special || entry.attr.mode & libc::S_IFMT != libc::S_IFDIR {
+            return Ok(entry);
+        }
+        let (path, depth) = if parent == ROOT_ID {
+            (self.root.join(component), 1)
+        } else {
+            match self.shallow.lock().unwrap().get(&parent) {
+                Some(s) => (s.path.join(component), s.depth + 1),
+                None => return Ok(entry),
+            }
+        };
+        if let Some(socket) = find_socket(&path) {
+            // From here on, fail rather than show the placeholder.
+            self.inner.forget(ctx, entry.inode, 1);
+            let ceph = self.attach(&path, socket)?;
+            let mut root = match ceph.client.call(&Request::Getattr { node: proto::ROOT_NODE })? {
+                Reply::Attr(a) => ceph.make_entry(proto::ROOT_NODE, a)?,
+                _ => return unexpected(),
+            };
+            if self.submounts.load(Ordering::Relaxed) {
+                root.attr.flags |= fuse::ATTR_SUBMOUNT;
+            }
+            return Ok(root);
+        }
+        if depth < MAX_DEPTH {
+            let mut shallow = self.shallow.lock().unwrap();
+            shallow.entry(entry.inode).or_insert(Shallow { path, depth, refs: 0 }).refs += 1;
+        }
+        Ok(entry)
+    }
+}
+
+impl<F: FileSystem<Inode = u64, Handle = u64> + Send + Sync> SerializableFileSystem for Mux<F> {}
+
+impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Mux<F> {
+    type Inode = u64;
+    type Handle = u64;
+    type DirIter = Entries<F::DirIter>;
+
+    fn init(&self, capable: FsOptions) -> Result<FsOptions> {
+        self.reset();
+        let submounts = self.announce && capable.contains(FsOptions::SUBMOUNTS);
+        self.submounts.store(submounts, Ordering::Relaxed);
+        self.inner.init(capable)
+    }
+
+    fn destroy(&self) {
+        self.reset();
+        self.inner.destroy()
+    }
+
+    fn lookup(&self, ctx: Context, parent: u64, name: LookupName<'_>) -> Result<Entry> {
+        if !is_ceph(parent) {
+            return self.lookup_inner(ctx, parent, name);
+        }
+        self.ceph(parent)?.entry(Request::Lookup { parent: parent & LOCAL, name: bytes(&name) })
+    }
+
+    fn forget(&self, ctx: Context, inode: u64, count: u64) {
+        self.batch_forget(ctx, vec![(inode, count)])
+    }
+
+    fn batch_forget(&self, ctx: Context, requests: Vec<(u64, u64)>) {
+        let mut ceph: HashMap<usize, Vec<(u64, u64)>> = HashMap::new();
+        for (inode, count) in requests {
+            if is_ceph(inode) {
+                ceph.entry(index(inode)).or_default().push((inode & LOCAL, count));
+                continue;
+            }
+            let mut shallow = self.shallow.lock().unwrap();
+            if let Some(s) = shallow.get_mut(&inode) {
+                s.refs = s.refs.saturating_sub(count);
+                if s.refs == 0 {
+                    shallow.remove(&inode);
+                }
+            }
+            drop(shallow);
+            self.inner.forget(ctx, inode, count);
+        }
+        for (i, nodes) in ceph {
+            if let Ok(m) = self.ceph(CEPH | (i as u64) << INDEX_SHIFT) {
+                for chunk in nodes.chunks(4096) {
+                    let _ = m.ok(Request::Forget { nodes: chunk.to_vec() });
+                }
+            }
+        }
+    }
+
+    fn getattr(&self, ctx: Context, inode: u64, handle: Option<u64>) -> Result<(fuse::Attr, Duration)> {
+        if !is_ceph(inode) {
+            return self.inner.getattr(ctx, inode, handle);
+        }
+        self.ceph(inode)?.get_attr(Request::Getattr { node: inode & LOCAL })
+    }
+
+    fn setattr(
+        &self,
+        ctx: Context,
+        inode: u64,
+        attr: fuse::SetattrIn,
+        handle: Option<u64>,
+        valid: SetattrValid,
+    ) -> Result<(fuse::Attr, Duration)> {
+        if !is_ceph(inode) {
+            return self.inner.setattr(ctx, inode, attr, handle, valid);
+        }
+        let mut mask = 0;
+        for (theirs, ours) in [
+            (SetattrValid::MODE, proto::SET_MODE),
+            (SetattrValid::UID, proto::SET_UID),
+            (SetattrValid::GID, proto::SET_GID),
+            (SetattrValid::SIZE, proto::SET_SIZE),
+            (SetattrValid::ATIME, proto::SET_ATIME),
+            (SetattrValid::MTIME, proto::SET_MTIME),
+            (SetattrValid::ATIME_NOW, proto::SET_ATIME_NOW),
+            (SetattrValid::MTIME_NOW, proto::SET_MTIME_NOW),
+            (SetattrValid::CTIME, proto::SET_CTIME),
+        ] {
+            if valid.contains(theirs) {
+                mask |= ours;
+            }
+        }
+        let time = |sec: u64, nsec| proto::Time { sec: sec as i64, nsec };
+        let set = proto::SetAttr {
+            valid: mask,
+            mode: attr.mode,
+            uid: attr.uid.into_inner(),
+            gid: attr.gid.into_inner(),
+            size: attr.size,
+            atime: time(attr.atime, attr.atimensec),
+            mtime: time(attr.mtime, attr.mtimensec),
+            ctime: time(attr.ctime, attr.ctimensec),
+        };
+        self.ceph_mut(inode)?.get_attr(Request::Setattr { node: inode & LOCAL, set })
+    }
+
+    fn readlink(&self, ctx: Context, inode: u64) -> Result<Vec<u8>> {
+        if !is_ceph(inode) {
+            return self.inner.readlink(ctx, inode);
+        }
+        match self.ceph(inode)?.client.call(&Request::Readlink { node: inode & LOCAL })? {
+            Reply::Bytes(b) => Ok(b),
+            _ => unexpected(),
+        }
+    }
+
+    fn symlink(&self, ctx: Context, target: &CStr, parent: u64, name: FileName<'_>, ext: Extensions) -> Result<Entry> {
+        if !is_ceph(parent) {
+            return self.inner.symlink(ctx, target, parent, name, ext);
+        }
+        let (name, target) = (bytes(&name), bytes(target));
+        self.ceph_mut(parent)?.entry(Request::Symlink { parent: parent & LOCAL, name, target })
+    }
+
+    fn mknod(
+        &self,
+        ctx: Context,
+        parent: u64,
+        name: FileName<'_>,
+        mode: u32,
+        rdev: u32,
+        umask: u32,
+        ext: Extensions,
+    ) -> Result<Entry> {
+        if !is_ceph(parent) {
+            return self.inner.mknod(ctx, parent, name, mode, rdev, umask, ext);
+        }
+        let (name, mode) = (bytes(&name), mode & !umask);
+        self.ceph_mut(parent)?.entry(Request::Mknod { parent: parent & LOCAL, name, mode })
+    }
+
+    fn mkdir(
+        &self,
+        ctx: Context,
+        parent: u64,
+        name: FileName<'_>,
+        mode: u32,
+        umask: u32,
+        ext: Extensions,
+    ) -> Result<Entry> {
+        if !is_ceph(parent) {
+            return self.inner.mkdir(ctx, parent, name, mode, umask, ext);
+        }
+        let (name, mode) = (bytes(&name), mode & !umask);
+        self.ceph_mut(parent)?.entry(Request::Mkdir { parent: parent & LOCAL, name, mode })
+    }
+
+    fn unlink(&self, ctx: Context, parent: u64, name: FileName<'_>) -> Result<()> {
+        if !is_ceph(parent) {
+            return self.inner.unlink(ctx, parent, name);
+        }
+        self.ceph_mut(parent)?.ok(Request::Unlink { parent: parent & LOCAL, name: bytes(&name) })
+    }
+
+    fn rmdir(&self, ctx: Context, parent: u64, name: FileName<'_>) -> Result<()> {
+        if !is_ceph(parent) {
+            return self.inner.rmdir(ctx, parent, name);
+        }
+        self.ceph_mut(parent)?.ok(Request::Rmdir { parent: parent & LOCAL, name: bytes(&name) })
+    }
+
+    fn rename(
+        &self,
+        ctx: Context,
+        olddir: u64,
+        oldname: FileName<'_>,
+        newdir: u64,
+        newname: FileName<'_>,
+        flags: u32,
+    ) -> Result<()> {
+        if !is_ceph(olddir) && !is_ceph(newdir) {
+            return self.inner.rename(ctx, olddir, oldname, newdir, newname, flags);
+        }
+        let ceph = self.same(olddir, newdir)?;
+        if flags != 0 {
+            return err(libc::EINVAL);
+        }
+        ceph.ok(Request::Rename {
+            parent: olddir & LOCAL,
+            name: bytes(&oldname),
+            newparent: newdir & LOCAL,
+            newname: bytes(&newname),
+        })
+    }
+
+    fn link(&self, ctx: Context, inode: u64, newparent: u64, newname: FileName<'_>) -> Result<Entry> {
+        if !is_ceph(inode) && !is_ceph(newparent) {
+            return self.inner.link(ctx, inode, newparent, newname);
+        }
+        self.same(inode, newparent)?.entry(Request::Link {
+            node: inode & LOCAL,
+            newparent: newparent & LOCAL,
+            newname: bytes(&newname),
+        })
+    }
+
+    fn open(&self, ctx: Context, inode: u64, kill_priv: bool, flags: u32) -> Result<(Option<u64>, OpenOptions)> {
+        if !is_ceph(inode) {
+            return self.inner.open(ctx, inode, kill_priv, flags);
+        }
+        let write = flags as i32 & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY;
+        let ceph = if write { self.ceph_mut(inode)? } else { self.ceph(inode)? };
+        let fh = ceph.handle(Request::Open { node: inode & LOCAL, flags })?;
+        Ok((Some(fh), ceph.open_options()))
+    }
+
+    fn create(
+        &self,
+        ctx: Context,
+        parent: u64,
+        name: FileName<'_>,
+        mode: u32,
+        kill_priv: bool,
+        flags: u32,
+        umask: u32,
+        ext: Extensions,
+    ) -> Result<(Entry, Option<u64>, OpenOptions)> {
+        if !is_ceph(parent) {
+            return self.inner.create(ctx, parent, name, mode, kill_priv, flags, umask, ext);
+        }
+        let ceph = self.ceph_mut(parent)?;
+        let (name, mode) = (bytes(&name), mode & !umask);
+        match ceph.client.call(&Request::Create { parent: parent & LOCAL, name, mode, flags })? {
+            Reply::Created { node, attr, fh } => {
+                Ok((ceph.make_entry(node, attr)?, Some(ceph.id(fh)?), ceph.open_options()))
+            }
+            _ => unexpected(),
+        }
+    }
+
+    fn read<W: ZeroCopyWriter>(
+        &self,
+        ctx: Context,
+        inode: u64,
+        handle: u64,
+        mut w: W,
+        size: u32,
+        off: u64,
+        lock_owner: Option<u64>,
+        flags: u32,
+    ) -> Result<usize> {
+        if !is_ceph(inode) {
+            return self.inner.read(ctx, inode, handle, w, size, off, lock_owner, flags);
+        }
+        let ceph = self.ceph(inode)?;
+        let len = size.min(proto::LANE_BUF as u32);
+        let mut lane = ceph.client.hold();
+        let n = match lane.call(&Request::Read { fh: handle & LOCAL, off, len })? {
+            Reply::Count(n) if n <= len as u64 => n as usize,
+            _ => return unexpected(),
+        };
+        if n == 0 {
+            return Ok(0);
+        }
+        w.read_from_file_at(lane.shared(), n, read_offset(n), None)
+    }
+
+    fn write<R: ZeroCopyReader>(
+        &self,
+        ctx: Context,
+        inode: u64,
+        handle: u64,
+        mut r: R,
+        size: u32,
+        off: u64,
+        lock_owner: Option<u64>,
+        delayed_write: bool,
+        kill_priv: bool,
+        flags: u32,
+    ) -> Result<usize> {
+        if !is_ceph(inode) {
+            return self
+                .inner
+                .write(ctx, inode, handle, r, size, off, lock_owner, delayed_write, kill_priv, flags);
+        }
+        let ceph = self.ceph_mut(inode)?;
+        let mut lane = ceph.client.hold();
+        let want = size.min(proto::LANE_BUF as u32) as usize;
+        let len = r.write_to_file_at(lane.shared(), want, 0, None)? as u32;
+        match lane.call(&Request::Write { fh: handle & LOCAL, off, len })? {
+            Reply::Count(n) if n <= len as u64 => Ok(n as usize),
+            _ => unexpected(),
+        }
+    }
+
+    fn flush(&self, ctx: Context, inode: u64, handle: u64, lock_owner: u64) -> Result<()> {
+        if !is_ceph(inode) {
+            return self.inner.flush(ctx, inode, handle, lock_owner);
+        }
+        // Ceph's capabilities keep other clients coherent without a flush.
+        self.ceph(inode).map(drop)
+    }
+
+    fn fsync(&self, ctx: Context, inode: u64, datasync: bool, handle: u64) -> Result<()> {
+        if !is_ceph(inode) {
+            return self.inner.fsync(ctx, inode, datasync, handle);
+        }
+        self.ceph(inode)?.ok(Request::Fsync { fh: handle & LOCAL, datasync })
+    }
+
+    fn fallocate(&self, ctx: Context, inode: u64, handle: u64, mode: u32, off: u64, len: u64) -> Result<()> {
+        if !is_ceph(inode) {
+            return self.inner.fallocate(ctx, inode, handle, mode, off, len);
+        }
+        self.ceph_mut(inode)?.ok(Request::Fallocate { fh: handle & LOCAL, mode, off, len })
+    }
+
+    fn release(
+        &self,
+        ctx: Context,
+        inode: u64,
+        flags: u32,
+        handle: u64,
+        flush: bool,
+        flock_release: bool,
+        lock_owner: Option<u64>,
+    ) -> Result<()> {
+        if !is_ceph(inode) {
+            return self.inner.release(ctx, inode, flags, handle, flush, flock_release, lock_owner);
+        }
+        self.ceph(inode)?.ok(Request::Release { fh: handle & LOCAL })
+    }
+
+    fn statfs(&self, ctx: Context, inode: u64) -> Result<libc::statvfs64> {
+        if !is_ceph(inode) {
+            return self.inner.statfs(ctx, inode);
+        }
+        match self.ceph(inode)?.client.call(&Request::Statfs { node: inode & LOCAL })? {
+            Reply::Statfs(s) => {
+                // Safe: all-zero is a valid statvfs64.
+                let mut st: libc::statvfs64 = unsafe { std::mem::zeroed() };
+                st.f_bsize = s.bsize as _;
+                st.f_frsize = s.frsize as _;
+                st.f_blocks = s.blocks as _;
+                st.f_bfree = s.bfree as _;
+                st.f_bavail = s.bavail as _;
+                st.f_files = s.files as _;
+                st.f_ffree = s.ffree as _;
+                st.f_namemax = s.namemax as _;
+                Ok(st)
+            }
+            _ => unexpected(),
+        }
+    }
+
+    fn setxattr(
+        &self,
+        ctx: Context,
+        inode: u64,
+        name: &CStr,
+        value: &[u8],
+        flags: u32,
+        extra: SetxattrFlags,
+    ) -> Result<()> {
+        if !is_ceph(inode) {
+            return self.inner.setxattr(ctx, inode, name, value, flags, extra);
+        }
+        self.xattr_enabled()?;
+        let (name, value) = (bytes(name), value.to_vec());
+        self.ceph_mut(inode)?.ok(Request::Setxattr { node: inode & LOCAL, name, value, flags })
+    }
+
+    fn getxattr(&self, ctx: Context, inode: u64, name: &CStr, size: u32) -> Result<GetxattrReply> {
+        if !is_ceph(inode) {
+            return self.inner.getxattr(ctx, inode, name, size);
+        }
+        self.xattr_enabled()?;
+        // Asked for before every write; the broker would refuse it anyway.
+        if name.to_bytes().starts_with(b"security.") {
+            return err(libc::ENODATA);
+        }
+        let req = Request::Getxattr { node: inode & LOCAL, name: bytes(name), size };
+        match self.ceph(inode)?.client.call(&req)? {
+            Reply::Count(n) => Ok(GetxattrReply::Count(n as u32)),
+            Reply::Bytes(b) => Ok(GetxattrReply::Value(b)),
+            _ => unexpected(),
+        }
+    }
+
+    fn listxattr(&self, ctx: Context, inode: u64, size: u32) -> Result<ListxattrReply> {
+        if !is_ceph(inode) {
+            return self.inner.listxattr(ctx, inode, size);
+        }
+        self.xattr_enabled()?;
+        match self.ceph(inode)?.client.call(&Request::Listxattr { node: inode & LOCAL, size })? {
+            Reply::Count(n) => Ok(ListxattrReply::Count(n as u32)),
+            Reply::Bytes(b) => Ok(ListxattrReply::Names(b)),
+            _ => unexpected(),
+        }
+    }
+
+    fn removexattr(&self, ctx: Context, inode: u64, name: &CStr) -> Result<()> {
+        if !is_ceph(inode) {
+            return self.inner.removexattr(ctx, inode, name);
+        }
+        self.xattr_enabled()?;
+        self.ceph_mut(inode)?.ok(Request::Removexattr { node: inode & LOCAL, name: bytes(name) })
+    }
+
+    fn opendir(&self, ctx: Context, inode: u64, flags: u32) -> Result<(Option<u64>, OpenOptions)> {
+        if !is_ceph(inode) {
+            return self.inner.opendir(ctx, inode, flags);
+        }
+        let fh = self.ceph(inode)?.handle(Request::Opendir { node: inode & LOCAL })?;
+        Ok((Some(fh), OpenOptions::empty()))
+    }
+
+    fn readdir(&self, ctx: Context, inode: u64, handle: u64, size: u32, off: u64) -> Result<Self::DirIter> {
+        if !is_ceph(inode) {
+            return self.inner.readdir(ctx, inode, handle, size, off).map(Entries::Inner);
+        }
+        match self.ceph(inode)?.client.call(&Request::Readdir { fh: handle & LOCAL, off, max: size })? {
+            Reply::Dirents(list) => {
+                let named: Vec<_> = list
+                    .into_iter()
+                    .filter_map(|d| Some((CString::new(d.name.as_slice()).ok()?, d)))
+                    .collect();
+                Ok(Entries::Ceph(named.into_iter(), None))
+            }
+            _ => unexpected(),
+        }
+    }
+
+    fn fsyncdir(&self, ctx: Context, inode: u64, datasync: bool, handle: u64) -> Result<()> {
+        if !is_ceph(inode) {
+            return self.inner.fsyncdir(ctx, inode, datasync, handle);
+        }
+        self.ceph(inode)?.ok(Request::Syncfs)
+    }
+
+    fn releasedir(&self, ctx: Context, inode: u64, flags: u32, handle: u64) -> Result<()> {
+        if !is_ceph(inode) {
+            return self.inner.releasedir(ctx, inode, flags, handle);
+        }
+        self.ceph(inode)?.ok(Request::Release { fh: handle & LOCAL })
+    }
+
+    fn access(&self, ctx: Context, inode: u64, mask: u32) -> Result<()> {
+        if !is_ceph(inode) {
+            return self.inner.access(ctx, inode, mask);
+        }
+        // The guest kernel checks modes itself; the broker enforces them.
+        Ok(())
+    }
+
+    fn lseek(&self, ctx: Context, inode: u64, handle: u64, off: u64, whence: u32) -> Result<u64> {
+        if !is_ceph(inode) {
+            return self.inner.lseek(ctx, inode, handle, off, whence);
+        }
+        match self.ceph(inode)?.client.call(&Request::Lseek { fh: handle & LOCAL, off, whence })? {
+            Reply::Count(n) => Ok(n),
+            _ => unexpected(),
+        }
+    }
+
+    fn copyfilerange(
+        &self,
+        ctx: Context,
+        inode_in: u64,
+        handle_in: u64,
+        offset_in: u64,
+        inode_out: u64,
+        handle_out: u64,
+        offset_out: u64,
+        len: u64,
+        flags: u64,
+    ) -> Result<usize> {
+        match (is_ceph(inode_in), is_ceph(inode_out)) {
+            (false, false) => self.inner.copyfilerange(
+                ctx, inode_in, handle_in, offset_in, inode_out, handle_out, offset_out, len, flags,
+            ),
+            // The guest then copies the data itself. ENOSYS would turn the
+            // call off for the passthrough mounts too.
+            (true, true) => err(libc::EOPNOTSUPP),
+            _ => err(libc::EXDEV),
+        }
+    }
+
+    fn syncfs(&self, ctx: Context, inode: u64) -> Result<()> {
+        if !is_ceph(inode) {
+            return self.inner.syncfs(ctx, inode);
+        }
+        self.ceph(inode)?.ok(Request::Syncfs)
+    }
+}

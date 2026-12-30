@@ -1,0 +1,8 @@
+[Unit]
+Description=Docker volume plugin for CephFS
+Requires=cephfs-volume-plugin.socket
+After=network-online.target
+
+[Service]
+ExecStart=/usr/libexec/cephfs-volume-plugin
+Restart=on-failure

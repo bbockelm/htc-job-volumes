@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Boot a guest on a share laid out as Kata lays it out, and test inside it.
+
+Needs a running cluster (dev/ceph-start, dev/populate.py).
+"""
+import glob
+import os
+import platform
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+XATTR = "--xattr" in sys.argv
+BIN = os.environ.get("BIN", "/work/target/debug")
+HERE = os.path.dirname(os.path.abspath(__file__))
+top = tempfile.mkdtemp(prefix="e2e-")
+os.chmod(top, 0o755)
+share = top + "/shared"
+os.mkdir(share)
+# Kata needs this too: later mounts must reach the daemon's namespace.
+subprocess.run(["mount", "--bind", share, share], check=True)
+subprocess.run(["mount", "--make-shared", share], check=True)
+cid = "c" * 64
+procs = []
+
+
+def run(*cmd):
+    subprocess.run(cmd, check=True)
+
+
+def bind(src, name, extra=()):
+    dst = f"{share}/{name}"
+    os.makedirs(dst)
+    run("mount", "--bind", src, dst)
+    return dst
+
+
+def broker(name, *args):
+    holder = f"{top}/{name}"
+    os.mkdir(holder, 0o755)
+    p = subprocess.Popen(
+        [BIN + "/cephfs-broker", "--placeholder", holder, "--root", "/shared", "--uid", "1001", "--gid", "1001",
+         "--id", "admin", "--keyring", "/etc/ceph/ceph.client.admin.keyring", "--fs", "cephfs",
+         "--run-as-uid", "990", "--run-as-gid", "990", *args], stdout=subprocess.PIPE, text=True)
+    procs.append(p)
+    assert p.stdout.readline() == "READY\n"
+    return p, holder
+
+
+def initramfs():
+    """Busybox, the virtiofs modules, and a script that enters the share."""
+    kernel = sorted(glob.glob("/boot/vmlinuz-*"))[-1]
+    release = kernel.split("vmlinuz-")[1]
+    root = top + "/initramfs"
+    for d in ("bin", "dev", "proc", "sys", "mnt", "m"):
+        os.makedirs(f"{root}/{d}")
+    shutil.copy("/bin/busybox", root + "/bin/busybox")
+    order = []
+    for mod in ("virtio_pci", "virtiofs"):
+        out = subprocess.run(["modprobe", "-S", release, "--show-depends", mod], capture_output=True, text=True, check=True)
+        for line in out.stdout.splitlines():
+            if line.startswith("insmod") and line.split()[1] not in order:
+                order.append(line.split()[1])
+    load = ""
+    for path in order:
+        name = os.path.basename(path)
+        shutil.copy(path, f"{root}/m/{name}")
+        if name.endswith(".xz"):
+            run("xz", "-d", f"{root}/m/{name}")
+            name = name[:-3]
+        load += f"insmod /m/{name}\n"
+    with open(root + "/init", "w") as f:
+        f.write(f"""#!/bin/busybox sh
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+{load}
+mount -t virtiofs kataShared /mnt || echo GUEST FAIL mount
+r=/mnt/{cid}/rootfs
+mount --bind /mnt/{cid}-1111111111111111-scratch $r/scratch
+mount --bind /mnt/{cid}-2222222222222222-staging $r/staging
+mount --bind /mnt/{cid}-3333333333333333-readonly $r/readonly
+mount --bind /dev $r/dev; mount --bind /proc $r/proc; mount -t tmpfs tmp $r/tmp
+chroot $r /usr/bin/env PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin python3 /guest_test.py
+sync
+poweroff -f
+""")
+    os.chmod(root + "/init", 0o755)
+    image = top + "/initramfs.cpio"
+    subprocess.run(f"cd {root} && find . | cpio -o -H newc --quiet > {image}", shell=True, check=True)
+    return kernel, image
+
+
+try:
+    # The container image: this one, with places to mount volumes.
+    rootfs = top + "/rootfs"
+    os.mkdir(rootfs)
+    for d in ("usr", "etc"):
+        run("cp", "-a", f"/{d}", rootfs) if d == "etc" else os.mkdir(f"{rootfs}/{d}")
+    for d in ("bin", "sbin", "lib"):
+        os.symlink("usr/" + d, f"{rootfs}/{d}")
+    if os.path.exists("/lib64"):
+        os.symlink("usr/lib64", f"{rootfs}/lib64")
+    for d in ("dev", "proc", "tmp", "scratch", "staging", "readonly", "var"):
+        os.mkdir(f"{rootfs}/{d}")
+    shutil.copy(HERE + "/guest_test.py", rootfs)
+    if XATTR:
+        open(rootfs + "/xattr", "w").close()
+    scratch = top + "/scratch"
+    os.mkdir(scratch)
+    os.chown(scratch, 1001, 1001)
+
+    rw, holder = broker("staging")
+    ro, ro_holder = broker("readonly", "--read-only")
+    bind(rootfs, cid + "/rootfs")
+    run("mount", "--bind", "/usr", f"{share}/{cid}/rootfs/usr")
+    bind(scratch, cid + "-1111111111111111-scratch")
+
+    sock_path = top + "/vhost.sock"
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(sock_path)
+    listener.listen(1)
+    fd = listener.fileno()
+    # Kata's arguments, plus its default extra ones and a larger thread pool.
+    fsd = subprocess.Popen(
+        [BIN + "/virtiofsd-ceph", "--cache=auto", "--shared-dir=" + share, f"--fd={fd}",
+         "--thread-pool-size=8", "--announce-submounts", *(["--xattr"] if XATTR else [])], pass_fds=[fd])
+    procs.append(fsd)
+    listener.close()
+    time.sleep(1)
+    # Volumes arrive after the daemon has entered its sandbox, as in Kata.
+    bind(holder, cid + "-2222222222222222-staging")
+    bind(ro_holder, cid + "-3333333333333333-readonly")
+
+    kernel, image = initramfs()
+    arm = platform.machine() == "aarch64"
+    accel = ["-accel", "kvm", "-cpu", "host"] if os.access("/dev/kvm", os.W_OK) else ["-accel", "tcg,thread=multi", "-cpu", "max"]
+    if arm and "tcg,thread=multi" in accel:
+        accel[-1] = "cortex-a72"
+    qemu = subprocess.Popen(
+        ["qemu-system-aarch64" if arm else "qemu-system-x86_64", "-M", "virt" if arm else "q35", *accel,
+         "-smp", "4", "-m", "1G", "-object", "memory-backend-memfd,id=mem,size=1G,share=on", "-numa", "node,memdev=mem",
+         "-kernel", kernel, "-initrd", image, "-append", "console=ttyAMA0 console=ttyS0 quiet panic=-1".replace("console=ttyS0 " if arm else "console=ttyAMA0 ", ""),
+         "-chardev", f"socket,id=fs,path={sock_path}", "-device", "vhost-user-fs-pci,chardev=fs,tag=kataShared,queue-size=1024",
+         "-nographic", "-no-reboot", "-nic", "none"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, errors="replace")
+    procs.append(qemu)
+    signal.signal(signal.SIGALRM, lambda *_: qemu.kill())
+    signal.alarm(480)
+    result = ""
+    for line in qemu.stdout:
+        print(line, end="", flush=True)
+        if "kill the read-only broker" in line:
+            ro.kill()
+        if "GUEST RESULT" in line:
+            result = line
+        if "daemons" not in globals() and "GUEST ok job_user_can_work" in line:
+            # The guest-facing process: no network, no route to the key.
+            daemons = [p for p in glob.glob("/proc/[0-9]*/ns/net")
+                       if os.path.basename(os.path.realpath(os.path.dirname(os.path.dirname(p)) + "/exe")) == "virtiofsd-ceph"
+                       and os.readlink(p) != os.readlink("/proc/self/ns/net")]
+            assert daemons, "virtiofsd-ceph is not in its own network namespace"
+            pid = daemons[0].split("/")[2]
+            links = subprocess.run(["nsenter", "-t", pid, "-n", "cat", "/proc/net/dev"], capture_output=True, text=True).stdout
+            assert not [l for l in links.splitlines()[2:] if not l.strip().startswith(("lo:", "tunl", "sit", "gre", "erspan", "ip_vti", "ip6", "gretap"))], links
+            assert not os.path.exists(f"/proc/{pid}/root/etc/ceph")
+            print("HOST ok router has no network and cannot see the keyring")
+    qemu.wait()
+    assert " 0 failed" in result, "guest tests failed: " + (result or "no result")
+    for name, p in (("virtiofsd-ceph", fsd), ("broker", rw)):
+        assert p.wait(timeout=30) == 0, f"{name} exited with {p.returncode}"
+    print("HOST ok daemons exited by themselves")
+
+    import cephfs
+    fs = cephfs.LibCephFS(conffile="/etc/ceph/ceph.conf", auth_id="admin", conf={"keyring": "/etc/ceph/ceph.client.admin.keyring"})
+    fs.mount()
+    f = fs.open(b"/shared/alice/last-write", "r")
+    assert fs.read(f, 0, 100) == b"from the guest"
+    assert fs.stat(b"/shared/alice/last-write").st_uid == 1001
+    fs.shutdown()
+    print("HOST ok unsynced data reached Ceph")
+finally:
+    for p in procs:
+        if p.poll() is None:
+            p.kill()
+    subprocess.run(f"grep -o ' {top}[^ ]*' /proc/mounts | sort -r | xargs -r umount -l", shell=True)

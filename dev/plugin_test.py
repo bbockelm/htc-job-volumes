@@ -1,0 +1,159 @@
+"""Runs in the Enterprise Linux container of dev/plugin-test."""
+import os, socket, subprocess, sys, time
+
+CONF = "/etc/kata-cephfs.conf"
+STATE = "/run/kata-cephfs/volumes"
+IMAGE = "busybox"
+
+
+def run(*cmd, ok=True):
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+    if ok is not None and (p.returncode == 0) != ok:
+        sys.exit(f"{' '.join(cmd)}: exit {p.returncode}\n{p.stdout}")
+    return p.stdout.strip()
+
+
+def wait(what, test, seconds=20):
+    end = time.time() + seconds
+    while not test():
+        if time.time() > end:
+            sys.exit(f"timed out: {what}\n" + run("journalctl", "-n", "30", "--no-pager", ok=None))
+        time.sleep(0.2)
+
+
+def mount(name, *opts, target="/data"):
+    # What HTCondor builds from DOCKER_VOLUME_DIR_xxx and _MOUNT_OPTS.
+    spec = [f"type=volume,source={name},target={target},volume-nocopy,volume-driver=cephfs"]
+    return ",".join(spec + [f"volume-opt={o}" for o in opts])
+
+
+def create(container, name, *opts, ok=True):
+    return run("docker", "create", "--name", container, "--mount", mount(name, *opts), IMAGE, "sleep", "600", ok=ok)
+
+
+def state(name):
+    return run("systemctl", "show", "-P", "ActiveState", f"cephfs-volume-{name}.service")
+
+
+def gone(name):
+    return state(name) == "inactive" and not os.path.exists(f"{STATE}/{name}")
+
+
+def router(name):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    s.connect(f"{STATE}/{name}/mnt/.cephfs-broker.sock")
+    assert s.recvmsg(65536, 65536)[0], "no greeting"
+    return s
+
+
+def process(name):
+    pid = run("systemctl", "show", "-P", "MainPID", f"cephfs-volume-{name}.service")
+    status = dict(l.split(":", 1) for l in open(f"/proc/{pid}/status").read().splitlines())
+    return open(f"/proc/{pid}/cmdline").read().split("\0"), status["Uid"].split()
+
+
+def test_lifecycle():
+    create("c1", "v1", "share=SHARED", "user=alice")
+    assert state("v1") == "inactive", "the broker must wait for docker start"
+    run("docker", "start", "c1")
+    assert state("v1") == "active"
+    args, uids = process("v1")
+    for a in ("--uid=1001", "--gid=1001", "--groups=2000", "--root=/shared"):
+        assert a in args, (a, args)
+    assert uids[0] == run("id", "-u", "cephfs-broker"), uids
+    assert ".cephfs-broker.sock" in run("docker", "exec", "c1", "ls", "-a", "/data")
+    vm = router("v1")
+    run("docker", "kill", "c1")
+    wait("broker gone", lambda: gone("v1"))
+    vm.close()
+    run("docker", "rm", "c1")
+    # The same name again, as after a checkpoint.
+    create("c1", "v1", "share=SHARED", "user=alice")
+    run("docker", "start", "c1")
+    run("docker", "rm", "-f", "c1")
+    wait("broker gone again", lambda: gone("v1"))
+
+
+def test_several_at_once():
+    names = [f"m{i}" for i in range(4)]
+    for n in names:
+        create(n, n, "share=shared", "user=bob")
+    procs = [subprocess.Popen(["docker", "start", n], stdout=subprocess.DEVNULL) for n in names]
+    assert all(p.wait(60) == 0 for p in procs)
+    assert all(state(n) == "active" for n in names)
+    run("docker", "rm", "-f", *names)
+    wait("all gone", lambda: all(gone(n) for n in names))
+
+
+def test_volume_serves_one_container():
+    create("c1", "v2", "share=SHARED", "user=alice")
+    create("c2", "v2", "share=SHARED", "user=alice")
+    run("docker", "start", "c1")
+    assert "in use" in run("docker", "start", "c2", ok=False)
+    assert state("v2") == "active", "the first container keeps its volume"
+    run("docker", "rm", "-f", "c1", "c2")
+
+
+def test_mistakes_are_explained():
+    for opts, want in [
+        (["user=alice"], "option share is required"),
+        (["share=SHARED"], "option user is required"),
+        (["share=NONE", "user=alice"], "NONE_PATH is not set"),
+        (["share=SHARED", "user=nobody-here"], "there is no user nobody-here"),
+        (["share=SHARED", "user=alice", "root=/"], "unknown option root"),
+    ]:
+        out = create("bad", "bad", *opts, ok=False)
+        assert want in out, out
+    for user, share, want in [("root", "SHARED", "refusing to serve files as root"),
+                              ("alice", "MISSING", "No such file"), ("alice", "NOKEY", "no key for client.other")]:
+        create("bad", "bad", f"share={share}", f"user={user}")
+        start = time.time()
+        out = run("docker", "start", "bad", ok=False)
+        assert want in out, out
+        assert time.time() - start < 20, "failed slowly"
+        # HTCondor reads the reason from here.
+        assert want in run("docker", "inspect", "-f", "{{.State.Error}}", "bad")
+        run("docker", "rm", "bad")
+        run("docker", "volume", "rm", "bad")
+
+
+def test_plugin_restart_leaves_containers_alone():
+    create("c1", "v3", "share=SHARED", "user=alice", "read_only=true")
+    run("docker", "start", "c1")
+    vm = router("v3")
+    assert "--read-only" in process("v3")[0]
+    run("systemctl", "restart", "cephfs-volume-plugin.service")
+    assert state("v3") == "active"
+    run("docker", "rm", "-f", "c1")
+    wait("broker gone", lambda: gone("v3"))
+    vm.close()
+
+
+def test_broker_leaves_with_its_vm():
+    create("c1", "v4", "share=SHARED", "user=alice")
+    run("docker", "start", "c1")
+    router("v4").close()
+    wait("broker gone", lambda: state("v4") == "inactive")
+    run("docker", "rm", "-f", "c1")
+    wait("volume gone", lambda: gone("v4"))
+
+
+wait("systemd", lambda: run("systemctl", "is-active", "docker", ok=None) == "active", 60)
+run("rpm", "-i", "/tmp/kata-cephfs.rpm")
+run("groupadd", "-g", "2000", "project")
+for name, uid in (("alice", "1001"), ("bob", "1002")):
+    run("useradd", "-M", "-u", uid, "-G", "project", name)
+with open(CONF, "a") as f:
+    for share, path, client in (("SHARED", "/shared", "admin"), ("MISSING", "/nowhere", "admin"), ("NOKEY", "/shared", "other")):
+        f.write(f"{share}_PATH = {path}\n{share}_CEPH_CLIENT = {client}\n{share}_CEPH_FS = cephfs\n"
+                f"{share}_CEPH_KEYRING = /etc/ceph/ceph.client.admin.keyring\n")
+# Docker is already running, and must not need a restart.
+run("systemctl", "enable", "--now", "cephfs-volume-plugin.socket")
+run("docker", "pull", "-q", IMAGE)
+for name, test in list(globals().items()):
+    if name.startswith("test_"):
+        test()
+        print("ok", name, flush=True)
+run("systemctl", "restart", "docker")
+run("rpm", "-e", "kata-cephfs")
+print("ok package removed; no leaks:", os.listdir(STATE))

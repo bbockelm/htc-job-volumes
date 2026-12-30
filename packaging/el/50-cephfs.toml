@@ -1,0 +1,4 @@
+# Installed by kata-cephfs. Remove to go back to Kata's own virtiofsd.
+[hypervisor.qemu]
+virtio_fs_daemon = "/usr/libexec/virtiofsd-ceph"
+virtio_fs_extra_args = ["--announce-submounts", "--thread-pool-size=16"]

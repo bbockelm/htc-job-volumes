@@ -1,0 +1,11 @@
+#!/bin/sh
+# Package a downloaded kata-static tarball. Usage: build-kata TARBALL OUTDIR
+set -e
+here=$(cd "$(dirname "$0")" && pwd)
+src=$(cd "$(dirname "$1")" && pwd)
+mkdir -p "$2" && out=$(cd "$2" && pwd)
+# Nothing is compiled, so this runs at native speed on any architecture.
+exec docker run --rm -v "$here/kata":/spec:ro -v "$src":/src:ro -v "$out":/out almalinux:10 bash -ec '
+dnf -q -y install rpm-build zstd >/dev/null
+rpmbuild -bb --target x86_64 --define "_sourcedir /src" --define "_rpmdir /out" --define "dist .el10" \
+  --define "_binary_payload w3.zstdio" /spec/kata-containers-static.spec'

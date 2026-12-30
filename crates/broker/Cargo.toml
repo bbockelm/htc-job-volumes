@@ -1,0 +1,17 @@
+[package]
+name = "cephfs-broker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cephfs-proto = { path = "../proto" }
+libc.workspace = true
+clap.workspace = true
+libseccomp-sys.workspace = true
+
+[build-dependencies]
+bindgen = "0.72"
+
+[dev-dependencies]
+postcard.workspace = true

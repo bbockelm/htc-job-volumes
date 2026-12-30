@@ -1,0 +1,77 @@
+# Debug information is stripped into the usual -debuginfo package.
+%global kataconf %{_sysconfdir}/kata-containers/runtime-rs/config.d
+
+Name:           kata-cephfs
+Version:        0.2.0
+Release:        1%{?dist}
+Summary:        CephFS volumes for Kata Containers through per-job libcephfs brokers
+License:        Apache-2.0 AND BSD-3-Clause
+Source0:        %{name}-%{version}.tar.gz
+ExclusiveArch:  x86_64 aarch64
+BuildRequires:  cargo, rust, gcc, clang-devel
+BuildRequires:  libcephfs-devel, libseccomp-devel, libcap-ng-devel
+BuildRequires:  systemd-rpm-macros
+%{?systemd_requires}
+%if 0%{?rhel} == 9
+%{?sysusers_requires_compat}
+%endif
+
+%description
+cephfs-broker holds one job's CephFS mount and Ceph key. virtiofsd-ceph
+replaces virtiofsd and shows brokers' directories to the guest.
+cephfs-volume-plugin starts a broker for each Docker volume that needs one.
+
+%prep
+%autosetup
+
+%build
+cargo build --release --locked --workspace
+
+%install
+install -D -m 0755 ${CARGO_TARGET_DIR:-target}/release/cephfs-broker %{buildroot}%{_libexecdir}/cephfs-broker
+install -D -m 0755 ${CARGO_TARGET_DIR:-target}/release/virtiofsd-ceph %{buildroot}%{_libexecdir}/virtiofsd-ceph
+install -D -m 0755 ${CARGO_TARGET_DIR:-target}/release/cephfs-volume-plugin %{buildroot}%{_libexecdir}/cephfs-volume-plugin
+install -D -m 0644 -t %{buildroot}%{_unitdir} packaging/el/cephfs-volume-plugin.socket packaging/el/cephfs-volume-plugin.service
+install -D -m 0644 packaging/el/cephfs.spec %{buildroot}%{_prefix}/lib/docker/plugins/cephfs.spec
+install -D -m 0644 packaging/el/kata-cephfs.conf %{buildroot}%{_sysconfdir}/kata-cephfs.conf
+install -D -m 0644 packaging/el/50-cephfs.toml %{buildroot}%{kataconf}/50-cephfs.toml
+install -D -m 0644 packaging/el/sysusers.conf %{buildroot}%{_sysusersdir}/%{name}.conf
+
+%if 0%{?rhel} == 9
+%pre
+%sysusers_create_compat %{_builddir}/%{name}-%{version}/packaging/el/sysusers.conf
+%endif
+
+%post
+%systemd_post cephfs-volume-plugin.socket
+
+%preun
+%systemd_preun cephfs-volume-plugin.socket cephfs-volume-plugin.service
+
+%postun
+%systemd_postun_with_restart cephfs-volume-plugin.service
+
+%files
+%license LICENSE-APACHE LICENSE-BSD-3-Clause
+%doc README.md
+%{_libexecdir}/cephfs-broker
+%{_libexecdir}/virtiofsd-ceph
+%{_libexecdir}/cephfs-volume-plugin
+%{_unitdir}/cephfs-volume-plugin.socket
+%{_unitdir}/cephfs-volume-plugin.service
+%dir %{_prefix}/lib/docker
+%dir %{_prefix}/lib/docker/plugins
+%{_prefix}/lib/docker/plugins/cephfs.spec
+%config(noreplace) %{_sysconfdir}/kata-cephfs.conf
+%dir %{_sysconfdir}/kata-containers
+%dir %{_sysconfdir}/kata-containers/runtime-rs
+%dir %{kataconf}
+%config(noreplace) %{kataconf}/50-cephfs.toml
+%{_sysusersdir}/%{name}.conf
+
+%changelog
+* Wed Dec 30 2026 kata-cephfs maintainers - 0.2.0-1
+- Add the Docker volume plugin
+
+* Wed Dec 30 2026 kata-cephfs maintainers - 0.1.0-1
+- First package

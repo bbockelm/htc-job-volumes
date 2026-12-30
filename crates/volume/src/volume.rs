@@ -1,0 +1,258 @@
+//! A volume is a directory: `options` holds what Docker asked for and `mnt` is
+//! the broker's placeholder. Its broker is a systemd unit named after it.
+
+use crate::{config, Fallible, Opt};
+use std::collections::HashMap;
+use std::ffi::{CStr, CString};
+use std::fs::{self, DirBuilder};
+use std::io;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub struct Volumes {
+    opt: Opt,
+    /// Volumes being mounted or removed right now.
+    busy: Mutex<Vec<String>>,
+}
+
+struct Busy<'a>(&'a Volumes, String);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.busy.lock().unwrap().retain(|n| *n != self.1);
+    }
+}
+
+struct User {
+    uid: u32,
+    gid: u32,
+    groups: Vec<u32>,
+}
+
+fn context(what: impl std::fmt::Display) -> impl Fn(io::Error) -> String {
+    move |e| format!("{what}: {e}")
+}
+
+fn mkdir(path: &Path, mode: u32) -> Fallible<()> {
+    DirBuilder::new().recursive(true).mode(mode).create(path).map_err(context(path.display()))
+}
+
+/// Names become file and unit names. Docker is this strict too.
+fn check_name(name: &str) -> Fallible<()> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_.-".contains(c);
+    if name.len() > 128 || !name.starts_with(|c: char| c.is_ascii_alphanumeric()) || !name.chars().all(plain) {
+        return Err(format!("invalid volume name {name:?}"));
+    }
+    Ok(())
+}
+
+fn unit(name: &str) -> String {
+    format!("cephfs-volume-{name}.service")
+}
+
+fn systemd(program: &str, args: &[String]) -> Fallible<Output> {
+    Command::new(program).args(args).output().map_err(context(program))
+}
+
+fn systemctl(args: &[&str]) -> Fallible<Output> {
+    systemd("systemctl", &args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+}
+
+fn look_up(name: &str) -> Fallible<User> {
+    let c_name = CString::new(name).map_err(|_| "invalid user name".to_string())?;
+    let mut buf = vec![0; 1 << 16];
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found = std::ptr::null_mut();
+    let ret = unsafe { libc::getpwnam_r(c_name.as_ptr(), &mut pw, buf.as_mut_ptr(), buf.len(), &mut found) };
+    if ret != 0 {
+        return Err(format!("cannot look up user {name}: {}", io::Error::from_raw_os_error(ret)));
+    }
+    if found.is_null() {
+        return Err(format!("there is no user {name}"));
+    }
+    let real_name = unsafe { CStr::from_ptr(pw.pw_name) };
+    let mut count = 1024;
+    let mut groups = vec![0; count as usize];
+    if unsafe { libc::getgrouplist(real_name.as_ptr(), pw.pw_gid, groups.as_mut_ptr(), &mut count) } < 0 {
+        return Err(format!("user {name} is in too many groups"));
+    }
+    groups.truncate(count as usize);
+    groups.retain(|g| *g != pw.pw_gid);
+    Ok(User { uid: pw.pw_uid, gid: pw.pw_gid, groups })
+}
+
+impl Volumes {
+    pub fn new(opt: Opt) -> Fallible<Volumes> {
+        mkdir(&opt.state, 0o755)?;
+        Ok(Volumes { opt, busy: Mutex::new(Vec::new()) })
+    }
+
+    fn dir(&self, name: &str) -> Fallible<PathBuf> {
+        check_name(name)?;
+        Ok(self.opt.state.join(name))
+    }
+
+    fn claim(&self, name: &str) -> Fallible<Busy<'_>> {
+        let mut busy = self.busy.lock().unwrap();
+        if busy.iter().any(|n| n == name) {
+            return Err(format!("volume {name} is busy"));
+        }
+        busy.push(name.to_string());
+        Ok(Busy(self, name.to_string()))
+    }
+
+    pub fn create(&self, name: &str, opts: &HashMap<String, String>) -> Fallible<()> {
+        let dir = self.dir(name)?;
+        for key in opts.keys() {
+            if !["share", "user", "read_only"].contains(&key.as_str()) {
+                return Err(format!("unknown option {key}"));
+            }
+        }
+        for key in ["share", "user"] {
+            if opts.get(key).is_none_or(|v| v.is_empty()) {
+                return Err(format!("option {key} is required"));
+            }
+        }
+        if opts.get("read_only").is_some_and(|v| v != "true" && v != "false") {
+            return Err("option read_only must be true or false".into());
+        }
+        // Report mistakes now rather than when the container starts.
+        config::share(&self.opt.config, &opts["share"])?;
+        look_up(&opts["user"])?;
+
+        let _busy = self.claim(name)?;
+        if self.active(name)? {
+            return Err(format!("volume {name} is in use"));
+        }
+        mkdir(&dir.join("mnt"), 0o755)?;
+        let file = dir.join("options");
+        fs::write(&file, serde_json::to_vec(opts).unwrap()).map_err(context(file.display()))
+    }
+
+    /// Where the volume is, if it exists.
+    pub fn get(&self, name: &str) -> Fallible<PathBuf> {
+        let dir = self.dir(name)?;
+        if !dir.join("options").exists() {
+            return Err(format!("no such volume: {name}"));
+        }
+        Ok(dir.join("mnt"))
+    }
+
+    pub fn list(&self) -> Fallible<Vec<(String, PathBuf)>> {
+        let entries = fs::read_dir(&self.opt.state).map_err(context(self.opt.state.display()))?;
+        let names = entries.flatten().filter_map(|e| e.file_name().into_string().ok());
+        Ok(names.filter_map(|n| self.get(&n).ok().map(|p| (n, p))).collect())
+    }
+
+    fn active(&self, name: &str) -> Fallible<bool> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let out = systemctl(&["show", "--property=ActiveState", "--value", &unit(name)])?;
+            match String::from_utf8_lossy(&out.stdout).trim() {
+                "inactive" | "failed" => return Ok(false),
+                // A job restarted from a checkpoint uses the same name again.
+                "deactivating" if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
+                _ => return Ok(true),
+            }
+        }
+    }
+
+    /// Start the volume's broker and wait until it has mounted CephFS.
+    pub fn mount(&self, name: &str) -> Fallible<PathBuf> {
+        let mnt = self.get(name)?;
+        let _busy = self.claim(name)?;
+        if self.active(name)? {
+            return Err(format!("volume {name} is in use by another container"));
+        }
+
+        let file = mnt.with_file_name("options");
+        let text = fs::read(&file).map_err(context(file.display()))?;
+        let opts: HashMap<String, String> =
+            serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+        let share = config::share(&self.opt.config, &opts["share"])?;
+        let user = look_up(&opts["user"])?;
+        let run_as = look_up(&self.opt.broker_user)?;
+
+        let unit = unit(name);
+        let mut args = vec![
+            "--quiet".to_string(),
+            format!("--unit={unit}"),
+            format!("--description=CephFS volume {name}"),
+            // Wait for the broker to report that it is ready.
+            "--service-type=notify".into(),
+            format!("--property=TimeoutStartSec={}", self.opt.mount_timeout),
+            // Ceph keeps a killed client's locks until its session times out.
+            "--property=SendSIGKILL=no".into(),
+            "--property=LimitNOFILE=524288".into(),
+            "--".into(),
+            self.opt.broker.display().to_string(),
+        ];
+        let mut arg = |option: &str, value: &str| args.push(format!("--{option}={value}"));
+        arg("placeholder", &mnt.display().to_string());
+        arg("root", &share.path);
+        arg("uid", &user.uid.to_string());
+        arg("gid", &user.gid.to_string());
+        if !user.groups.is_empty() {
+            let groups: Vec<_> = user.groups.iter().map(u32::to_string).collect();
+            arg("groups", &groups.join(","));
+        }
+        arg("id", &share.client);
+        arg("keyring", &share.keyring);
+        if let Some(conf) = &share.conf {
+            arg("conf", conf);
+        }
+        if let Some(fs) = &share.fs {
+            arg("fs", fs);
+        }
+        arg("run-as-uid", &run_as.uid.to_string());
+        arg("run-as-gid", &run_as.gid.to_string());
+        if opts.get("read_only").is_some_and(|v| v == "true") {
+            args.push("--read-only".into());
+        }
+
+        // A failed unit of this name may be left from an earlier attempt.
+        systemctl(&["reset-failed", &unit])?;
+        let out = systemd("systemd-run", &args)?;
+        if out.status.success() {
+            return Ok(mnt);
+        }
+        let status = systemctl(&["show", "--property=StatusText", "--value", &unit])?;
+        let reason = String::from_utf8_lossy(&status.stdout).trim().to_string();
+        systemctl(&["reset-failed", &unit])?;
+        if reason.is_empty() {
+            Err(format!("CephFS did not mount: {}", String::from_utf8_lossy(&out.stderr).trim()))
+        } else {
+            Err(format!("CephFS did not mount: {reason}"))
+        }
+    }
+
+    pub fn remove(&self, name: &str) -> Fallible<()> {
+        let dir = self.dir(name)?;
+        let _busy = self.claim(name)?;
+        // Docker must not wait for a slow Ceph to say goodbye.
+        systemctl(&["stop", "--no-block", &unit(name)])?;
+        match fs::remove_dir_all(&dir) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(context(dir.display())(e)),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_name;
+
+    #[test]
+    fn names_are_safe_in_paths_and_units() {
+        for good in ["a", "staging_slot1_3_100_0", "A.b-c"] {
+            assert!(check_name(good).is_ok(), "{good}");
+        }
+        for bad in ["", ".", "..", "-x", "a/b", "a b", "a@b", "a%i", &"a".repeat(129)] {
+            assert!(check_name(bad).is_err(), "{bad}");
+        }
+    }
+}

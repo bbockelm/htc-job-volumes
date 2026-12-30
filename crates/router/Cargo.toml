@@ -1,0 +1,21 @@
+[package]
+name = "virtiofsd-ceph"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0 AND BSD-3-Clause"
+
+[dependencies]
+cephfs-proto = { path = "../proto" }
+virtiofsd = "=1.15.0"
+# Versions below follow virtiofsd's.
+vhost = "0.18.1"
+vhost-user-backend = "0.24.1"
+vm-memory = { version = "=0.18.0", features = ["backend-mmap", "backend-atomic"] }
+vmm-sys-util = "0.15.0"
+capng = "0.2.2"
+env_logger = "0.8.4"
+syslog = "6.1"
+libc.workspace = true
+log.workspace = true
+clap.workspace = true
+libseccomp-sys.workspace = true

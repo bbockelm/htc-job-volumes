@@ -1,0 +1,112 @@
+# kata-cephfs
+
+CephFS volumes for [Kata Containers](https://katacontainers.io), without a CephFS mount on the host and without giving the guest, or anything the guest talks to, a Ceph key.
+
+This is a prototype. Its tests use a real Ceph cluster and a real QEMU guest; it has not yet been run under Kata itself.
+
+## How it works
+
+```
+ guest VM            host, one pair per job
+┌─────────┐ virtio  ┌────────────────┐  Unix socket  ┌───────────────┐
+│ job     │────────▶│ virtiofsd-ceph │──────────────▶│ cephfs-broker │────▶ Ceph
+│ /staging│   fs    │ (router)       │ shared memory │ libcephfs, key│
+└─────────┘         └────────────────┘               └───────────────┘
+                     no network, no key               no guest access
+```
+
+- **`cephfs-broker`** mounts one CephFS directory with libcephfs. It reads the key as root, then switches to an unprivileged user. Every operation runs as the user and groups given on its command line. The router cannot ask for a different user or name a path outside the directory.
+- **`virtiofsd-ceph`** is virtiofsd 1.15.0 with one addition. When a shared directory contains a broker's socket (`.cephfs-broker.sock`), the guest sees the broker's CephFS directory there instead. Everything else behaves as in virtiofsd.
+- **`cephfs-volume-plugin`** is a Docker volume plugin. It starts a broker when a container starts and stops it afterwards.
+
+Kata starts one virtiofsd per VM and bind-mounts each volume into its shared directory, so a container manager only has to mount the *placeholder* directory that holds the socket.
+
+## Install
+
+Packages for Enterprise Linux are built with:
+
+```
+packaging/build-el 10 tentacle amd64 out
+packaging/build-kata kata-static-4.5.0-amd64.tar.zst out
+```
+
+The first makes `kata-cephfs`, which installs the programs, the `cephfs-broker` user, and a Kata drop-in that selects `virtiofsd-ceph`. The second repackages Kata's own release for hosts whose distribution has no Kata package.
+
+## Use with Docker
+
+List the CephFS directories to share in `/etc/kata-cephfs.conf`:
+
+```
+STAGING_PATH = /staging
+STAGING_CEPH_CLIENT = staging
+STAGING_CEPH_KEYRING = /etc/ceph/ceph.client.staging.keyring
+```
+
+Then enable the plugin. Docker does not need a restart.
+
+```
+systemctl enable --now cephfs-volume-plugin.socket
+docker run --runtime io.containerd.kata.v2 --mount \
+    type=volume,source=job1,target=/staging,volume-nocopy,volume-driver=cephfs,volume-opt=share=STAGING,volume-opt=user=alice ...
+```
+
+| Option | |
+|---|---|
+| `share` | Name of a share in the configuration file. Required. |
+| `user` | Host user whose ID and groups every operation runs as. Required; must not be root. |
+| `read_only` | `true` to refuse all changes. |
+
+Always include `volume-nocopy`, and use a new volume name for each container: a volume serves one container and disappears when that container stops. Under an ordinary runtime the volume appears empty except for the broker's socket.
+
+Each broker is a systemd unit, `cephfs-volume-NAME.service`, with its messages in the journal. Restarting the plugin does not affect running containers.
+
+## Use with HTCondor
+
+For Docker universe jobs, let HTCondor name a volume for each job:
+
+```
+DOCKER_VOLUMES = $(DOCKER_VOLUMES) CEPH_STAGING
+DOCKER_MOUNT_VOLUMES = $(DOCKER_MOUNT_VOLUMES) CEPH_STAGING
+DOCKER_VOLUME_DIR_CEPH_STAGING = strcat("staging_", splitSlotName(MY.Name)[0], "_", TARGET.ClusterId, "_", TARGET.ProcId, ":/staging")
+DOCKER_VOLUME_DIR_CEPH_STAGING_TYPE = volume
+DOCKER_VOLUME_DIR_CEPH_STAGING_MOUNT_OPTS = strcat("volume-nocopy,volume-driver=cephfs,volume-opt=share=STAGING,volume-opt=user=", TARGET.Owner)
+DOCKER_EXTRA_ARGUMENTS = $(DOCKER_EXTRA_ARGUMENTS) --runtime=io.containerd.kata.v2 --cpus=4
+```
+
+Kata sizes the VM from `--cpus`; without it, a job gets one CPU.
+
+## Use without Docker's plugin
+
+Start a broker by hand, as root, with a root-owned placeholder directory:
+
+```
+mkdir -m 0755 /run/example
+/usr/libexec/cephfs-broker --placeholder /run/example \
+    --uid 1001 --gid 1001 --groups 2000 --root /staging \
+    --id staging --keyring /etc/ceph/ceph.client.staging.keyring \
+    --run-as-uid "$(id -u cephfs-broker)" --run-as-gid "$(id -g cephfs-broker)"
+```
+
+Once it prints `READY`, bind-mount the placeholder into one container. The broker exits when the VM does, on SIGTERM, or if no VM connects within `--connect-timeout` seconds. Do not SIGKILL it: Ceph then keeps its locks and cached state until the session times out, and other clients of the same files wait.
+
+## Security
+
+A guest that takes over `virtiofsd-ceph` gets what the job already had: its own directory, as its own user. It gets no key and no network.
+
+A guest that goes on to take over `cephfs-broker` gets the key. Ceph's path restrictions cover metadata only: with the usual `allow rw tag cephfs data=<fs>` capability, that key can read and write all file data in the filesystem. Use a separate key for these volumes, limited to the needed pools or namespaces.
+
+## Behaviour to know about
+
+- Changes made by other clients can take about a second to appear (`--cache-timeout-ms`).
+- File locks work between processes in the VM, not between VMs.
+- If a broker dies, its volume returns `ENOTCONN` until the VM restarts.
+- Extended attributes need `--xattr` in `virtio_fs_extra_args`; only `user.*` can be set.
+
+## Development
+
+```
+docker build -t kata-cephfs-dev dev
+dev/run dev/test    # broker tests against a throwaway Ceph cluster
+dev/run dev/e2e     # the same cluster, from inside a QEMU guest
+dev/plugin-test RPM # the packaged plugin with Docker and systemd on EL10
+```

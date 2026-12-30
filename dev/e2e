@@ -1,0 +1,7 @@
+#!/bin/sh
+# End-to-end test in a real guest. Run through dev/run.
+set -e
+cargo build --workspace
+dev/ceph-start
+python3 dev/populate.py
+python3 dev/e2e.py "$@"

@@ -1,0 +1,8 @@
+#!/bin/sh
+# Broker tests against a throwaway cluster. Run through dev/run.
+set -e
+export RUSTFLAGS="${RUSTFLAGS:--D warnings}"
+cargo test --workspace --no-run
+dev/ceph-start
+python3 dev/populate.py
+cargo test --workspace -- --include-ignored "$@"
