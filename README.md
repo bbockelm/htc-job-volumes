@@ -102,6 +102,17 @@ A guest that goes on to take over `cephfs-broker` gets the key. Ceph's path rest
 - If a broker dies, its volume returns `ENOTCONN` until the VM restarts.
 - Extended attributes need `--xattr` in `virtio_fs_extra_args`; only `user.*` can be set.
 
+## Check a host
+
+`check/vm-check` tests a share from inside a small VM, using Kata's QEMU and kernel but not Kata itself. It does not need the host's `vhost` module.
+
+```
+check/build-initramfs out/check && cp check/vm-check out/check/
+out/check/vm-check --share STAGING --user alice    # on the host, as root
+```
+
+It writes only in a new directory in the share, which it removes. If the host has the share mounted too, it times the same work there.
+
 ## Development
 
 ```

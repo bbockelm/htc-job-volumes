@@ -1,0 +1,20 @@
+#!/bin/sh
+# Make the boot image for vm-check: BusyBox and a script that starts the check.
+# Usage: build-initramfs OUTDIR
+set -e
+mkdir -p "$1"
+exec docker run --rm --platform linux/amd64 -v "$(cd "$1" && pwd)":/out debian:trixie-slim sh -ec '
+apt-get -qq update && apt-get -qq install -y busybox-static cpio >/dev/null 2>&1
+mkdir -p /r/bin /r/etc /r/dev /r/proc /r/sys /r/tmp /r/mnt && cd /r
+cp /bin/busybox bin/
+cat > init <<"INIT"
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev; mount -t tmpfs -o size=90% tmp /tmp
+mount -t virtiofs kataShared /mnt && sh /mnt/check/guest.sh || echo "FAIL guest could not start"
+sync
+poweroff -f
+INIT
+chmod 755 init
+find . | cpio -o -H newc --quiet | gzip -9 > /out/initramfs.gz'

@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Check a CephFS volume from inside a virtual machine, without Kata.
+
+Run as root on a host with the kata-cephfs and kata-containers-static packages
+and the volume plugin enabled:
+
+    vm-check --share SHARE --user USER
+
+Docker's volume plugin mounts the share, and a small VM built from Kata's QEMU
+and kernel uses it through virtiofsd-ceph. All files are written as USER in one
+new directory in the share, which is removed at the end. If the share is also
+mounted on the host, the same work is timed there for comparison.
+"""
+import argparse
+import os
+import pwd
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATE = "/run/kata-cephfs/volumes"
+
+# Timed the same way in the guest and on the host. Runs in an empty directory.
+SMALL_FILES = r"""
+now() { read a b < /proc/uptime; echo $a; }
+rate() { echo "$1 $2 $3 $N" | awk '{ d = $3 - $2; if (d < 0.01) d = 0.01; printf "PERF %s %d files/s\n", $1, $4 / d }'; }
+t0=$(now); i=0
+while [ $i -lt $N ]; do echo $i > small.$i; i=$((i+1)); done
+t1=$(now); rm -f small.*; t2=$(now)
+rate create $t0 $t1; rate delete $t1 $t2
+"""
+
+GUEST = r"""
+V=/mnt/@VOLUME@
+D=$V/@RUN@
+N=@FILES@; export N
+bad=0
+check() { name=$1; shift; if "$@" > /tmp/out 2>&1; then echo "ok   $name"; else echo "FAIL $name: $(tail -n 2 /tmp/out | tr '\n' ' ')"; bad=$((bad+1)); fi; }
+user() { su tester -c "$1"; }
+refused() { ! "$@"; }
+now() { read a b < /proc/uptime; echo $a; }
+speed() { # NAME COMMAND: prints nothing if the command fails
+	t0=$(now); user "$2" || return; t1=$(now)
+	echo "$t0 $t1" | awk -v n="$1" '{ d = $2 - $1; if (d < 0.01) d = 0.01; printf "PERF %s %d MiB/s\n", n, @SIZE@ / d }'
+}
+
+echo "tester:x:@UID@:@GID@::/:/bin/sh" > /etc/passwd
+echo "tester:x:@GID@:" > /etc/group
+chmod 1777 /tmp
+
+echo "CephFS directory as the guest sees it:"
+ls -lan $V | head -n 12
+check "volume is CephFS, not the placeholder" test ! -e $V/.cephfs-broker.sock
+check "make a directory" user "mkdir $D"
+[ $bad = 0 ] || { echo "RESULT $bad failed"; exit; }
+check "write and read back" user "echo one > $D/a && [ \$(cat $D/a) = one ]"
+check "append" user "echo two >> $D/a && [ \$(wc -l < $D/a) = 2 ]"
+check "rename over an existing file" user "echo new > $D/b && mv $D/b $D/a && [ \$(cat $D/a) = new ]"
+check "symbolic and hard links" user "ln -s a $D/s && ln $D/a $D/h && [ \$(cat $D/s)\$(cat $D/h) = newnew ]"
+check "truncate" user "truncate -s 1000000 $D/t && [ \$(stat -c %s $D/t) = 1000000 ]"
+check "delete" user "rm $D/s $D/h $D/t && [ ! -e $D/t ]"
+check "guest root acts as the user" sh -c "touch $D/by-root && [ \$(stat -c %u $D/by-root) = @UID@ ]"
+check "guest root cannot give files to root" refused chown 0:0 $D/by-root
+check "guest root cannot make devices" refused mknod $D/dev c 1 3
+
+head -c @SIZE@m /dev/urandom > /tmp/data
+speed write "dd if=/tmp/data of=$D/from-guest bs=1M conv=fsync 2>/dev/null"
+check "bulk write is complete" test "$(stat -c %s $D/from-guest)" = $((@SIZE@ * 1048576))
+user "cd $D && sh /mnt/check/small.sh"
+sha256sum < /tmp/data > /mnt/check/guest.sum
+rm /tmp/data
+echo HANDOFF
+i=0; while [ ! -e /mnt/check/go ] && [ $i -lt 300 ]; do sleep 1; i=$((i+1)); done
+if [ -e /mnt/check/host.sum ]; then
+	echo 3 > /proc/sys/vm/drop_caches
+	speed read "dd if=$D/from-host of=/dev/null bs=1M 2>/dev/null"
+	check "host's file is complete" test "$(stat -c %s $D/from-host)" = $((@SIZE@ * 1048576))
+	check "host's file arrives intact" sh -c "sha256sum < $D/from-host | cmp - /mnt/check/host.sum"
+fi
+check "clean up" user "rm -r $D"
+echo "RESULT $bad failed"
+"""
+
+
+def run(*cmd, **kw):
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180, **kw)
+    if p.returncode:
+        raise SystemExit(f"FAIL {' '.join(cmd)}\n{p.stdout}")
+    return p.stdout.strip()
+
+
+def config(path, share):
+    values = {}
+    for line in open(path):
+        if "=" in line and not line.lstrip().startswith("#"):
+            key, value = line.split("=", 1)
+            values[key.strip().upper()] = value.strip()
+    key = share.upper() + "_PATH"
+    if key not in values:
+        raise SystemExit(f"{path} does not set {key}")
+    return values[key]
+
+
+class Host:
+    """The same directory through the host's own mount, as the same user."""
+
+    def __init__(self, directory, user):
+        self.dir, self.user = directory, user
+        self.problems = 0
+        self.perf = {}
+
+    def sh(self, script, **env):
+        ids = ["--reuid", str(self.user.pw_uid), "--regid", str(self.user.pw_gid), "--init-groups"]
+        return run("setpriv", *ids, "sh", "-ec", script, env={"PATH": os.environ["PATH"], **env}, cwd="/")
+
+    def check(self, name, ok):
+        print(("ok   " if ok else "FAIL ") + name, flush=True)
+        self.problems += not ok
+
+    def timed(self, name, mib, script):
+        start = time.monotonic()
+        self.sh(script)
+        self.perf[name] = int(mib / max(time.monotonic() - start, 0.001))
+
+    def compare(self, run_dir, check, size, files):
+        d = f"{self.dir}/{run_dir}"
+        self.check("host sees the guest's files as the user's", os.stat(d + "/by-root").st_uid == self.user.pw_uid)
+        self.timed("read", size, f"dd if={d}/from-guest of=/dev/null bs=1M 2>&1")
+        want = open(check + "/guest.sum").read()
+        self.check("guest's file arrives intact", self.sh(f"sha256sum < {d}/from-guest") == want.strip())
+        with open(check + "/data", "wb") as f:
+            for _ in range(size):
+                f.write(os.urandom(1 << 20))
+        self.timed("write", size, f"dd if={check}/data of={d}/from-host bs=1M conv=fsync 2>&1")
+        with open(check + "/data", "rb") as f:
+            total = subprocess.run(["sha256sum"], stdin=f, stdout=subprocess.PIPE, check=True).stdout
+        os.unlink(check + "/data")
+        for line in self.sh(f"cd {d} && . {check}/small.sh", N=str(files)).splitlines():
+            m = re.match(r"PERF (\w+) (\d+)", line)
+            if m:
+                self.perf[m[1]] = int(m[2])
+        with open(check + "/host.sum", "wb") as f:
+            f.write(total)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--share", required=True, help="name of a share in the configuration file")
+    ap.add_argument("--user", required=True)
+    ap.add_argument("--host-dir", help="where the host has the share mounted; default: its CephFS path")
+    ap.add_argument("--size", type=int, default=1024, help="MiB to write and read each way (default: %(default)s)")
+    ap.add_argument("--files", type=int, default=500, help="small files to create (default: %(default)s)")
+    ap.add_argument("--cpus", type=int, default=4)
+    ap.add_argument("--config", default="/etc/kata-cephfs.conf")
+    ap.add_argument("--image", default="almalinux:10", help="container image that holds the volume")
+    ap.add_argument("--qemu", default="/opt/kata/bin/qemu-system-x86_64")
+    ap.add_argument("--kernel", default="/opt/kata/share/kata-containers/vmlinux.container")
+    ap.add_argument("--timeout", type=int, default=600)
+    ap.add_argument("--tcg", action="store_true", help="emulate the CPU instead of using KVM")
+    opt = ap.parse_args()
+
+    if os.geteuid() != 0:
+        raise SystemExit("run this as root")
+    initrd = HERE + "/initramfs.gz"
+    for path in (opt.qemu, opt.kernel, initrd, "/usr/libexec/virtiofsd-ceph", *([] if opt.tcg else ["/dev/kvm"])):
+        if not os.path.exists(path):
+            raise SystemExit(f"{path} is missing")
+    if not os.path.exists("/run/kata-cephfs/plugin.sock"):
+        raise SystemExit("first run: systemctl enable --now cephfs-volume-plugin.socket")
+    user = pwd.getpwnam(opt.user)
+    path = opt.host_dir or config(opt.config, opt.share)
+
+    name = f"vm-check-{os.getpid()}"
+    top = f"/run/{name}"
+    share, check = top + "/share", top + "/share/check"
+    volume = "c" * 64 + "-0123456789abcdef-volume"
+    os.makedirs(check, 0o755)
+    host = Host(path, user) if os.path.isdir(path) else None
+    fsd = qemu = None
+    result, perf, passed = None, {}, False
+    # So that Ctrl-C and kill also clean up.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))
+    try:
+        print(f"Mounting share {opt.share} for {opt.user} ...", flush=True)
+        run("docker", "run", "-d", "--name", name, "--mount",
+            f"type=volume,source={name},target=/data,volume-nocopy,volume-driver=cephfs,"
+            f"volume-opt=share={opt.share},volume-opt=user={opt.user}", opt.image, "sleep", str(opt.timeout + 60))
+        print("ok   plugin started the broker and CephFS is mounted", flush=True)
+
+        # Laid out as Kata does it: a shared mount that volumes are added to.
+        run("mount", "--bind", share, share)
+        run("mount", "--make-shared", share)
+        values = {"VOLUME": volume, "RUN": name, "FILES": opt.files, "SIZE": opt.size, "UID": user.pw_uid, "GID": user.pw_gid}
+        with open(check + "/guest.sh", "w") as f:
+            f.write(re.sub(r"@([A-Z]+)@", lambda m: str(values[m[1]]), GUEST))
+        with open(check + "/small.sh", "w") as f:
+            f.write(SMALL_FILES)
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(top + "/fs.sock")
+        listener.listen(1)
+        log = open(top + "/virtiofsd.log", "w+")
+        fd = listener.fileno()
+        fsd = subprocess.Popen(["/usr/libexec/virtiofsd-ceph", "--cache=auto", f"--shared-dir={share}", f"--fd={fd}",
+                                "--thread-pool-size=16", "--announce-submounts"], pass_fds=[fd], stderr=log)
+        listener.close()
+        os.mkdir(f"{share}/{volume}")
+        run("mount", "--bind", f"{STATE}/{name}/mnt", f"{share}/{volume}")
+
+        # Room for the test data, which the guest keeps in memory.
+        mem = f"{2048 + 2 * opt.size}M"
+        qemu = subprocess.Popen(
+            [opt.qemu, "-M", "q35", *(["-accel", "tcg", "-cpu", "max"] if opt.tcg else ["-accel", "kvm", "-cpu", "host"]),
+             "-smp", str(opt.cpus), "-m", mem, "-object", f"memory-backend-memfd,id=mem,size={mem},share=on",
+             "-numa", "node,memdev=mem", "-kernel", opt.kernel, "-initrd", initrd,
+             "-append", "console=ttyS0 quiet panic=-1", "-chardev", f"socket,id=fs,path={top}/fs.sock",
+             "-device", "vhost-user-fs-pci,chardev=fs,tag=kataShared,queue-size=1024",
+             "-nodefaults", "-display", "none", "-serial", "stdio", "-no-reboot"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+
+        def expired(*_):
+            print("FAIL timed out", flush=True)
+            qemu.kill()
+        signal.signal(signal.SIGALRM, expired)
+        signal.alarm(opt.timeout)
+        for line in qemu.stdout:
+            line = line.strip()
+            m = re.match(r"PERF (\w+) (\d+)", line)
+            if m:
+                perf[m[1]] = int(m[2])
+            elif line == "HANDOFF":
+                try:
+                    if host:
+                        host.compare(name, check, opt.size, opt.files)
+                    else:
+                        print(f"(the host has no {path}: no comparison)")
+                finally:
+                    open(check + "/go", "w").close()
+            elif line.startswith("RESULT"):
+                result = line
+            elif line:
+                print(line, flush=True)
+        qemu.wait()
+        signal.alarm(0)
+
+        ends = {}
+        try:
+            ends["virtiofsd-ceph leaves with the VM"] = fsd.wait(30) == 0
+        except subprocess.TimeoutExpired:
+            ends["virtiofsd-ceph leaves with the VM"] = False
+        run("docker", "rm", "-f", name)
+        unit = f"cephfs-volume-{name}.service"
+        for _ in range(60):
+            state = subprocess.run(["systemctl", "show", "-P", "ActiveState", unit], stdout=subprocess.PIPE, text=True).stdout.strip()
+            if state == "inactive":
+                break
+            time.sleep(0.5)
+        ends["broker unmounts and exits"] = state == "inactive"
+        for what, ok in ends.items():
+            print(("ok   " if ok else "FAIL ") + what)
+        kinds = {"write", "create", "delete"} | ({"read"} if host else set())
+        missing = kinds - perf.keys() | (kinds - host.perf.keys() if host else set())
+        if missing:
+            print("FAIL not measured: " + ", ".join(sorted(missing)))
+        passed = not missing and result == "RESULT 0 failed" and all(ends.values()) and not (host and host.problems)
+
+        if perf:
+            print(f"\n{'':8}{'VM':>8}{'host':>8}")
+            for key, label in (("write", "MiB/s"), ("read", "MiB/s"), ("create", "files/s"), ("delete", "files/s")):
+                theirs = host.perf.get(key, "-") if host else "-"
+                print(f"{key:8}{perf.get(key, '-'):>8}{theirs:>8}  {label}")
+        if not passed:
+            log.seek(0)
+            print("\nvirtiofsd-ceph:\n" + log.read()[-3000:])
+            subprocess.run(["journalctl", "--no-pager", "-n", "20", "-u", unit])
+        print("\nPASSED" if passed else "\nFAILED")
+    finally:
+        for p in (qemu, fsd):
+            if p and p.poll() is None:
+                p.terminate()
+                p.wait()
+        subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if host and os.path.isdir(f"{path}/{name}"):
+            host.sh(f"rm -rf {path}/{name}")
+        for m in (f"{share}/{volume}", share):
+            subprocess.run(["umount", "-l", m], stderr=subprocess.DEVNULL)
+        if not any(top in l for l in open("/proc/mounts")):
+            shutil.rmtree(top)
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

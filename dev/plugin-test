@@ -2,9 +2,12 @@
 # Test the packaged volume plugin with real Docker and systemd on Enterprise
 # Linux 10, against a throwaway cluster. Run on the host, not through dev/run:
 #   dev/plugin-test out/aarch64/kata-cephfs-0.2.0-1.el10.aarch64.rpm
+# To test check/vm-check there instead, add a directory with its initramfs.gz
+# and an x86_64 Kata kernel, named vmlinux.container.
 set -e
 rpm=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 here=$(cd "$(dirname "$0")/.." && pwd)
+vm=${2:+$(cd "$2" && pwd)}
 id=kcfs-plugin-$$
 cleanup() {
 	docker rm -f -v $id-ceph $id-el >/dev/null 2>&1 || true
@@ -15,10 +18,13 @@ docker network create $id >/dev/null
 docker run -d --init --name $id-ceph --network $id --ulimit nofile=1048576 --shm-size 1g \
 	-v "$here":/work:ro kata-cephfs-dev sleep 1800 >/dev/null
 docker build -q -t kata-cephfs-el10-docker - >/dev/null <<'DOCKERFILE'
+FROM debian:trixie-slim AS qemu
+RUN apt-get -qq update && apt-get -qq install -y --no-install-recommends qemu-system-x86 >/dev/null 2>&1
 FROM almalinux:10
+COPY --from=qemu / /deb/
 RUN dnf -q -y install epel-release centos-release-ceph-tentacle && \
     curl -sSfo /etc/yum.repos.d/docker-ce.repo https://download.docker.com/linux/centos/docker-ce.repo && \
-    dnf -q -y install systemd docker-ce-29.10.2 libcephfs2 libseccomp libcap-ng python3 iptables-nft procps-ng && \
+    dnf -q -y install systemd docker-ce-29.10.2 libcephfs2 libseccomp libcap-ng python3 iptables-nft procps-ng ceph-fuse && \
     systemctl enable docker && mkdir -p /etc/docker && \
     echo '{"storage-driver": "overlay2"}' > /etc/docker/daemon.json
 CMD ["/sbin/init"]
@@ -28,4 +34,24 @@ docker run -d --name $id-el --network $id --privileged --cgroupns private -v /va
 	-v "$here/dev":/dev-scripts:ro -v "$rpm":/tmp/kata-cephfs.rpm:ro kata-cephfs-el10-docker >/dev/null
 docker exec $id-ceph sh -c 'dev/ceph-start && python3 dev/populate.py' >/dev/null 2>&1
 docker exec $id-ceph tar c -C /etc ceph | docker exec -i $id-el tar x -C /etc
-docker exec $id-el python3 /dev-scripts/plugin_test.py
+if [ -z "$vm" ]; then
+	docker exec $id-el python3 /dev-scripts/plugin_test.py
+	exit
+fi
+docker cp -L -q "$vm" $id-el:/vm
+docker cp -q "$here/check/vm-check" $id-el:/vm/
+docker exec -i $id-el sh -es <<'SCRIPT'
+until systemctl is-active -q docker; do sleep 1; done
+rpm -i /tmp/kata-cephfs.rpm
+groupadd -g 2000 project && useradd -M -u 1001 -G project alice
+printf '%s\n' 'T_PATH = /shared/alice' 'T_CEPH_CLIENT = admin' 'T_CEPH_FS = cephfs' \
+	'T_CEPH_KEYRING = /etc/ceph/ceph.client.admin.keyring' >> /etc/kata-cephfs.conf
+systemctl enable -q --now cephfs-volume-plugin.socket
+mkdir -p /ceph && ceph-fuse --id admin --client_fs cephfs /ceph >/dev/null 2>&1
+# Enterprise Linux has no QEMU that emulates x86, so borrow Debian's.
+mkdir -p /deb/run /deb/vm && mount --bind /run /deb/run && mount --bind /vm /deb/vm
+printf '#!/bin/sh\nexec chroot /deb qemu-system-x86_64 "$@"\n' > /usr/local/bin/qemu-x86 && chmod +x /usr/local/bin/qemu-x86
+/vm/vm-check --share T --user alice --host-dir /ceph/shared/alice --size 32 --files 50 --image busybox \
+	--tcg --qemu /usr/local/bin/qemu-x86 --kernel /vm/vmlinux.container
+echo "left behind: $(ls -A /ceph/shared/alice; ls -d /run/vm-check* 2>/dev/null; docker ps -aq; ls -A /run/kata-cephfs/volumes)"
+SCRIPT
