@@ -11,6 +11,8 @@ pub struct Share {
     pub keyring: String,
     pub conf: Option<String>,
     pub fs: Option<String>,
+    /// How far Ceph reads ahead of a sequential reader.
+    pub readahead_mb: Option<u32>,
 }
 
 /// Read again for each volume, so that changes need no restart.
@@ -32,12 +34,20 @@ fn parse(text: &str, name: &str) -> Fallible<Share> {
     let mut take = |suffix: &str| values.remove(&format!("{name}_{suffix}")).filter(|v| !v.is_empty());
     let (path, client, keyring) = (take("PATH"), take("CEPH_CLIENT"), take("CEPH_KEYRING"));
     let need = |value: Option<String>, suffix: &str| value.ok_or(format!("{name}_{suffix} is not set"));
+    let readahead_mb = match take("READAHEAD_MB") {
+        None => None,
+        Some(v) => match v.parse() {
+            Ok(n) if n > 0 => Some(n),
+            _ => return Err(format!("{name}_READAHEAD_MB must be a positive whole number, not {v:?}")),
+        },
+    };
     Ok(Share {
         path: need(path, "PATH")?,
         client: need(client, "CEPH_CLIENT")?,
         keyring: need(keyring, "CEPH_KEYRING")?,
         conf: take("CEPH_CONF"),
         fs: take("CEPH_FS"),
+        readahead_mb,
     })
 }
 
@@ -51,8 +61,18 @@ mod tests {
                     STAGING_CEPH_KEYRING = /k\nSTAGING_CEPH_FS =\nOTHER_PATH = /other\n";
         let share = parse(text, "Staging").unwrap();
         assert_eq!((share.path.as_str(), share.client.as_str()), ("/staging", "ep"));
-        assert_eq!((share.conf, share.fs), (None, None));
+        assert_eq!((share.conf, share.fs, share.readahead_mb), (None, None, None));
         assert_eq!(parse(text, "other").unwrap_err(), "OTHER_CEPH_CLIENT is not set");
         assert!(parse("nonsense", "x").is_err());
+    }
+
+    #[test]
+    fn readahead_is_a_positive_number() {
+        let with = |v: &str| parse(&format!("A_PATH=/a\nA_CEPH_CLIENT=c\nA_CEPH_KEYRING=/k\nA_READAHEAD_MB = {v}\n"), "a");
+        assert_eq!(with("64").unwrap().readahead_mb, Some(64));
+        assert_eq!(with("").unwrap().readahead_mb, None);
+        for bad in ["0", "-1", "64M", "1.5"] {
+            assert!(with(bad).unwrap_err().contains("A_READAHEAD_MB"), "{bad}");
+        }
     }
 }

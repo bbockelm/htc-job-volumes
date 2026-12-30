@@ -172,6 +172,7 @@ def main():
             raise SystemExit(f"{path} is missing")
     if not os.path.exists("/run/kata-cephfs/plugin.sock"):
         raise SystemExit("first run: systemctl enable --now cephfs-volume-plugin.socket")
+    os.umask(0o022)  # the guest user must reach what is shared
     user = pwd.getpwnam(opt.user)
     path = opt.host_dir or config(opt.config, opt.share)
 

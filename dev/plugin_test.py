@@ -74,6 +74,16 @@ def test_lifecycle():
     wait("broker gone again", lambda: gone("v1"))
 
 
+def test_readahead():
+    create("c1", "v5", "share=FAST", "user=alice")
+    run("docker", "start", "c1")
+    args, _ = process("v5")
+    for a in ("client_readahead_max_bytes=67108864", "client_readahead_max_periods=0"):
+        assert f"--ceph-option={a}" in args, (a, args)
+    run("docker", "rm", "-f", "c1")
+    wait("broker gone", lambda: gone("v5"))
+
+
 def test_several_at_once():
     names = [f"m{i}" for i in range(4)]
     for n in names:
@@ -101,6 +111,7 @@ def test_mistakes_are_explained():
         (["share=NONE", "user=alice"], "NONE_PATH is not set"),
         (["share=SHARED", "user=nobody-here"], "there is no user nobody-here"),
         (["share=SHARED", "user=alice", "root=/"], "unknown option root"),
+        (["share=TYPO", "user=alice"], "TYPO_READAHEAD_MB must be a positive whole number"),
     ]:
         out = create("bad", "bad", *opts, ok=False)
         assert want in out, out
@@ -113,8 +124,8 @@ def test_mistakes_are_explained():
         assert time.time() - start < 20, "failed slowly"
         # HTCondor reads the reason from here.
         assert want in run("docker", "inspect", "-f", "{{.State.Error}}", "bad")
+        assert gone("bad"), "a failed mount must not leave its volume behind"
         run("docker", "rm", "bad")
-        run("docker", "volume", "rm", "bad")
 
 
 def test_plugin_restart_leaves_containers_alone():
@@ -144,9 +155,11 @@ run("groupadd", "-g", "2000", "project")
 for name, uid in (("alice", "1001"), ("bob", "1002")):
     run("useradd", "-M", "-u", uid, "-G", "project", name)
 with open(CONF, "a") as f:
-    for share, path, client in (("SHARED", "/shared", "admin"), ("MISSING", "/nowhere", "admin"), ("NOKEY", "/shared", "other")):
+    for share, path, client in (("SHARED", "/shared", "admin"), ("MISSING", "/nowhere", "admin"), ("NOKEY", "/shared", "other"),
+                                ("FAST", "/shared", "admin"), ("TYPO", "/shared", "admin")):
         f.write(f"{share}_PATH = {path}\n{share}_CEPH_CLIENT = {client}\n{share}_CEPH_FS = cephfs\n"
                 f"{share}_CEPH_KEYRING = /etc/ceph/ceph.client.admin.keyring\n")
+    f.write("FAST_READAHEAD_MB = 64\nTYPO_READAHEAD_MB = 64M\n")
 # Docker is already running, and must not need a restart.
 run("systemctl", "enable", "--now", "cephfs-volume-plugin.socket")
 run("docker", "pull", "-q", IMAGE)

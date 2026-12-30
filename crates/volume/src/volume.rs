@@ -168,7 +168,19 @@ impl Volumes {
         if self.active(name)? {
             return Err(format!("volume {name} is in use by another container"));
         }
+        self.start(name, &mnt).inspect_err(|_| {
+            // Docker does not unmount what never mounted, so nothing else
+            // would remove the volume.
+            if let Some(dir) = mnt.parent() {
+                if let Err(e) = fs::remove_dir_all(dir) {
+                    eprintln!("cannot remove {}: {e}", dir.display());
+                }
+            }
+        })?;
+        Ok(mnt)
+    }
 
+    fn start(&self, name: &str, mnt: &Path) -> Fallible<()> {
         let file = mnt.with_file_name("options");
         let text = fs::read(&file).map_err(context(file.display()))?;
         let opts: HashMap<String, String> =
@@ -208,6 +220,11 @@ impl Volumes {
         if let Some(fs) = &share.fs {
             arg("fs", fs);
         }
+        if let Some(mb) = share.readahead_mb {
+            arg("ceph-option", &format!("client_readahead_max_bytes={}", u64::from(mb) << 20));
+            // Otherwise the smaller of the two limits applies.
+            arg("ceph-option", "client_readahead_max_periods=0");
+        }
         arg("run-as-uid", &run_as.uid.to_string());
         arg("run-as-gid", &run_as.gid.to_string());
         if opts.get("read_only").is_some_and(|v| v == "true") {
@@ -218,7 +235,7 @@ impl Volumes {
         systemctl(&["reset-failed", &unit])?;
         let out = systemd("systemd-run", &args)?;
         if out.status.success() {
-            return Ok(mnt);
+            return Ok(());
         }
         let status = systemctl(&["show", "--property=StatusText", "--value", &unit])?;
         let reason = String::from_utf8_lossy(&status.stdout).trim().to_string();

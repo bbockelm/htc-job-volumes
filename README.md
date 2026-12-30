@@ -42,6 +42,8 @@ STAGING_CEPH_CLIENT = staging
 STAGING_CEPH_KEYRING = /etc/ceph/ceph.client.staging.keyring
 ```
 
+Shares can also set `STAGING_CEPH_CONF`, `STAGING_CEPH_FS`, and `STAGING_READAHEAD_MB`, which is how far Ceph reads ahead of a job that reads a file in order. Ceph's own default is normally 16 MB; 64 can be faster on hard drives.
+
 Then enable the plugin. Docker does not need a restart.
 
 ```
@@ -56,7 +58,7 @@ docker run --runtime io.containerd.kata.v2 --mount \
 | `user` | Host user whose ID and groups every operation runs as. Required; must not be root. |
 | `read_only` | `true` to refuse all changes. |
 
-Always include `volume-nocopy`, and use a new volume name for each container: a volume serves one container and disappears when that container stops. Under an ordinary runtime the volume appears empty except for the broker's socket.
+Always include `volume-nocopy`, and use a new volume name for each container: a volume serves one container and disappears when that container stops or fails to start. Under an ordinary runtime the volume appears empty except for the broker's socket.
 
 Each broker is a systemd unit, `cephfs-volume-NAME.service`, with its messages in the journal. Restarting the plugin does not affect running containers.
 

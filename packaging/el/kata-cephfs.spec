@@ -2,7 +2,7 @@
 %global kataconf %{_sysconfdir}/kata-containers/runtime-rs/config.d
 
 Name:           kata-cephfs
-Version:        0.2.0
+Version:        0.2.1
 Release:        1%{?dist}
 Summary:        CephFS volumes for Kata Containers through per-job libcephfs brokers
 License:        Apache-2.0 AND BSD-3-Clause
@@ -70,6 +70,10 @@ install -D -m 0644 packaging/el/sysusers.conf %{buildroot}%{_sysusersdir}/%{name
 %{_sysusersdir}/%{name}.conf
 
 %changelog
+* Wed Dec 30 2026 kata-cephfs maintainers - 0.2.1-1
+- Add the READAHEAD_MB setting for shares
+- Remove a volume when CephFS cannot be mounted for it
+
 * Wed Dec 30 2026 kata-cephfs maintainers - 0.2.0-1
 - Add the Docker volume plugin
 
