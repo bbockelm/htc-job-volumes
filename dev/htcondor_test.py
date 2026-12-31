@@ -134,6 +134,9 @@ def started(job, times=1):
         s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         s.connect(f"/run/kata-cephfs/volumes/{unit[len('cephfs-volume-'):-len('.service')]}/mnt/.cephfs-broker.sock")
         vms.append(s)
+    # Without CephFS, Kata cannot create the container, and HTCondor holds the job.
+    name = f"HTCJob{job.replace('.', '_')}_"
+    wait(f"container of {job}", lambda: run("docker", "ps", "-q", "--filter", f"name={name}", "--filter", "status=running"))
     return unit
 
 
@@ -164,7 +167,7 @@ wait("a slot with Docker", lambda: run("condor_status", "-const", "HasDocker", "
 print(run("condor_version").splitlines()[0], "with Kata" if KATA else "without Kata")
 
 # A job for which all goes well.
-use = f"cat {HERS}/input > result && echo written > {HERS}/output && ls /projects > projects && cat projects" if KATA else "sleep 4; echo fine > result"
+use = f"sleep 4; cat {HERS}/input > result && echo written > {HERS}/output && ls /projects > projects && cat projects" if KATA else "sleep 4; echo fine > result"
 home = "ls /home > /home/alice/homes; cat /reference/genome > /home/alice/copy; touch /reference/x || echo kept > /home/alice/kept"
 good = submit("good", f"{home}; {use}; id -u")
 unit = started(good)

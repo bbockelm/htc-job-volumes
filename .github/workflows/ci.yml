@@ -57,6 +57,8 @@ jobs:
       - run: dev/run dev/e2e
       - run: dev/run dev/e2e --xattr --no-userns
       - run: dev/run dev/e2e --few-open --root-container
+      # Ubuntu keeps users without privileges from mounting in their own namespaces.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: dev/run dev/e2e --user-router
 
   package:
