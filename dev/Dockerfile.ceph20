@@ -1,0 +1,9 @@
+# For dev/test against the Ceph release that the packages are built with.
+FROM almalinux:10
+RUN dnf -q -y install epel-release dnf-plugins-core centos-release-ceph-tentacle && crb enable \
+    && dnf -q -y install cargo rust gcc clang-devel libcephfs-devel libseccomp-devel libcap-ng-devel \
+      ceph-mon ceph-osd ceph-mds ceph-mgr ceph-common python3-cephfs \
+      util-linux procps-ng hostname attr strace \
+    && dnf -q clean all
+ENV CARGO_HOME=/opt/cargo
+WORKDIR /work

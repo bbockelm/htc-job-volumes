@@ -8,9 +8,9 @@ use crate::{config, htcondor, Fallible, Opt};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, DirBuilder};
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Mutex;
@@ -271,6 +271,10 @@ impl Volumes {
 
         if opts.get("htcondor").is_some_and(|v| v == "true") {
             let scratch = htcondor::scratch(&self.opt.docker_socket, name)?;
+            let owner = fs::metadata(&scratch).map_err(context(scratch.display()))?.uid();
+            if owner != user.uid {
+                return Err(format!("option user: the job runs as user {owner}, not as {}", opts["user"]));
+            }
             let file = mnt.with_file_name("scratch");
             fs::write(&file, scratch.as_os_str().as_bytes()).map_err(context(file.display()))?;
         }
@@ -331,7 +335,7 @@ impl Volumes {
             arg("ceph-option", "client_readahead_max_periods=0");
         }
         if let Some(max) = share.max_files {
-            arg("max-nodes", &max.to_string());
+            arg("max-open-nodes", &max.to_string());
         }
         arg("run-as-uid", &run_as.uid.to_string());
         arg("run-as-gid", &run_as.gid.to_string());
@@ -362,8 +366,11 @@ impl Volumes {
             // In this order: it reports before it exits.
             let gone = systemctl(&["show", "--property=ActiveState", "--value", &unit(name)])
                 .is_ok_and(|out| ["inactive", "failed"].contains(&String::from_utf8_lossy(&out.stdout).trim()));
-            let text = fs::read_to_string(report).map_err(context(report.display()))?;
-            match text.trim() {
+            // The broker is not to be trusted with more memory than this.
+            let mut text = Vec::new();
+            let read = fs::File::open(report).and_then(|f| f.take(4096).read_to_end(&mut text));
+            read.map_err(context(report.display()))?;
+            match String::from_utf8_lossy(&text).trim() {
                 "ok" => return Ok(()),
                 "" if gone => return Err("its broker died".into()),
                 "" if Instant::now() >= deadline => {
@@ -387,8 +394,10 @@ impl Volumes {
                 let scratch = Path::new(OsStr::from_bytes(&scratch));
                 if let Err(why) = self.wait_for_data(name, &dir.join("report")) {
                     eprintln!("volume {name}: telling HTCondor to run the job again: {why}");
-                    htcondor::fail(scratch, &format!("CephFS volume {name}: {why}"))
-                        .map_err(context(scratch.display()))?;
+                    // Clean up even if that is not possible.
+                    if let Err(e) = htcondor::fail(scratch, &format!("CephFS volume {name}: {why}")) {
+                        eprintln!("volume {name}: cannot tell HTCondor: {}: {e}", scratch.display());
+                    }
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}

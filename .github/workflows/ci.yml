@@ -32,6 +32,17 @@ jobs:
       - run: dev/run cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: dev/run dev/test
 
+  broker20:
+    name: Broker tests with the packages' Ceph release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      KATA_CEPHFS_IMAGE: kata-cephfs-dev20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker build -t kata-cephfs-dev20 -f dev/Dockerfile.ceph20 dev
+      - run: dev/run dev/test
+
   guest:
     name: QEMU guest tests
     runs-on: ubuntu-24.04
@@ -44,6 +55,7 @@ jobs:
       - *image
       - run: dev/run dev/e2e
       - run: dev/run dev/e2e --xattr --no-userns
+      - run: dev/run dev/e2e --few-open
 
   package:
     name: RPM for EL${{ matrix.el }}
@@ -81,6 +93,25 @@ jobs:
           path: rpm
       - run: dev/plugin-test rpm/kata-cephfs-[0-9]*.x86_64.rpm
 
+  htcondor:
+    name: HTCondor tests on EL${{ matrix.el }}
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        el: [9, 10]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *buildx
+      - *image
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rpm-el${{ matrix.el }}
+          path: rpm
+      - run: dev/htcondor-test rpm/kata-cephfs-[0-9]*.x86_64.rpm
+
   kata:
     name: Kata (experimental)
     needs: package
@@ -109,3 +140,5 @@ jobs:
           mkdir -p kata-rpm && cp "$(find built -name 'kata-containers-static-*.rpm')" kata-rpm/
       - run: sudo modprobe -a kvm vhost_vsock vhost_net && ls -l /dev/kvm /dev/vhost-vsock /dev/vhost-net
       - run: dev/kata-test rpm/kata-cephfs-[0-9]*.x86_64.rpm kata-rpm/*.rpm
+      - if: always()
+        run: dev/htcondor-test rpm/kata-cephfs-[0-9]*.x86_64.rpm kata-rpm/*.rpm

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Test the packaged volume plugin with real Docker and systemd on the Enterprise
 # Linux that it is for, against a throwaway cluster. Run on the host, not through dev/run:
-#   dev/plugin-test out/aarch64/kata-cephfs-0.2.5-1.el10.aarch64.rpm
+#   dev/plugin-test out/aarch64/kata-cephfs-0.2.6-1.el10.aarch64.rpm
 # To test check/vm-check there instead, add a directory with its initramfs.gz
 # and an x86_64 Kata kernel, named vmlinux.container.
 set -e

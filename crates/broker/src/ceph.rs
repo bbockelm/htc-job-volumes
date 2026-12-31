@@ -27,7 +27,7 @@ use crate::outcome;
 const NOFOLLOW: u32 = libc::AT_SYMLINK_NOFOLLOW as u32;
 const WANT: u32 = ffi::CEPH_STATX_BASIC_STATS;
 /// CEPH_NOSNAP, the snapshot id of everything outside snapshots.
-const NO_SNAPSHOT: u64 = -2i64 as u64;
+pub const NO_SNAPSHOT: u64 = -2i64 as u64;
 
 fn check(ret: i64) -> Result<i64> {
     if ret < 0 {
@@ -289,6 +289,14 @@ impl Mount {
         Ok(Inode { m: self.clone(), p, kind: libc::S_IFDIR, snapshot: false })
     }
 
+    /// Get back an inode that was let go of while `Inode::can_reopen`.
+    pub fn reopen(self: &Arc<Self>, vino: Vino, kind: u32) -> Result<Inode> {
+        let mut p = ptr::null_mut();
+        let id = ffi::vinodeno_t { ino: ffi::inodeno_t { val: vino.0 }, snapid: ffi::snapid_t { val: vino.1 } };
+        check(unsafe { ffi::ceph_ll_lookup_vino(self.cm, id, &mut p) } as i64)?;
+        Ok(Inode { m: self.clone(), p, kind, snapshot: false })
+    }
+
     pub fn sync(&self) -> Result<()> {
         check(unsafe { ffi::ceph_sync_fs(self.cm) } as i64).map(drop)
     }
@@ -337,6 +345,56 @@ impl Inode {
 
     pub fn in_snapshot(&self) -> bool {
         self.snapshot
+    }
+
+    /// Whether nothing changes for the job if this is closed and later found
+    /// again by its number.
+    pub fn can_reopen(&self) -> bool {
+        // By number, libcephfs would confuse it with the file as it is now.
+        if self.snapshot {
+            return false;
+        }
+        // Ceph forgets a deleted file once nobody has it open. What libcephfs has
+        // cached may be from before that.
+        let mut stx = MaybeUninit::<ffi::ceph_statx>::zeroed();
+        let (want, root) = (ffi::CEPH_STATX_NLINK, self.m.root);
+        let ret = unsafe { ffi::ceph_ll_getattr(self.m.cm, self.p, stx.as_mut_ptr(), want, NOFOLLOW, root) };
+        if ret != 0 || unsafe { stx.assume_init() }.stx_nlink == 0 {
+            return false;
+        }
+        !self.is_dir() || self.quota() == -libc::ENODATA
+    }
+
+    fn quota(&self) -> i32 {
+        let name = c"ceph.quota".as_ptr();
+        unsafe { ffi::ceph_ll_getxattr(self.m.cm, self.p, name, ptr::null_mut(), 0, self.m.root) }
+    }
+
+    /// Whether this is a directory with a quota. libcephfs enforces that only
+    /// while it knows the directory, and does not look for it when it meets a
+    /// file below.
+    pub fn has_quota(&self) -> bool {
+        self.is_dir() && !self.snapshot && self.quota() >= 0
+    }
+
+    /// The same for all that refer to one inode, and for no others.
+    pub fn address(&self) -> usize {
+        self.p as usize
+    }
+
+    /// Fail unless user `uid`, who is the job's, may read this. Only files and
+    /// directories have contents that a permission to read could be about.
+    pub fn check_readable(&self, uid: u32) -> Result<()> {
+        if !matches!(self.kind, libc::S_IFREG | libc::S_IFDIR) {
+            return Err(Error::from_raw_os_error(libc::ENODATA));
+        }
+        let attr = self.getattr()?.0;
+        if attr.uid == uid {
+            let readable = attr.mode & libc::S_IRUSR != 0;
+            return if readable { Ok(()) } else { Err(Error::from_raw_os_error(libc::EACCES)) };
+        }
+        // For others there can be an ACL, which libcephfs knows how to read.
+        if self.is_dir() { self.opendir().map(drop) } else { self.open(libc::O_RDONLY).map(drop) }
     }
 
     pub fn getattr(&self) -> Result<(Attr, Vino)> {

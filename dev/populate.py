@@ -43,7 +43,7 @@ def remove(path):
     fs.rmdir(path)
 
 
-for old in (b"/projects", b"/shared", b"/outside"):
+for old in (b"/projects", b"/staging", b"/shared", b"/outside"):
     try:
         if old == b"/projects":
             fs.rmdir(old + b"/.snap/all")
@@ -81,9 +81,14 @@ fs.symlink(b"open", b"/projects/link")
 for i in range(300):
     directory(b"/projects/closed-%03d" % i, 0o700, 1002, 1002)
 fs.mkdir(b"/projects/.snap/all", 0o755)
-directory(b"/shared/small", 0o700, 1001, 1001)
-fs.setxattr(b"/shared/small", "ceph.quota.max_bytes", b"4000000", 0)
+for name in (b"/shared/small", b"/shared/tight", b"/shared/limited"):
+    directory(name, 0o700, 1001, 1001)
+    fs.setxattr(name, "ceph.quota.max_bytes", b"4000000", 0)
 directory(b"/shared/drop", 0o2777, 0, 2000)
+directory(b"/staging", 0o755)
+directory(b"/staging/a", 0o755)
+directory(b"/staging/a/alice", 0o700, 1001, 1001)
+file(b"/staging/a/alice/input", b"from CephFS", 0o600, 1001, 1001)
 directory(b"/outside", 0o777)
 file(b"/outside/file", b"outside", 0o666, 1001, 1001)
 fs.unmount()

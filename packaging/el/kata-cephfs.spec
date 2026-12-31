@@ -2,7 +2,7 @@
 %global kataconf %{_sysconfdir}/kata-containers/runtime-rs/config.d
 
 Name:           kata-cephfs
-Version:        0.2.5
+Version:        0.2.6
 Release:        1%{?dist}
 Summary:        CephFS volumes for Kata Containers through per-job libcephfs brokers
 License:        Apache-2.0 AND BSD-3-Clause
@@ -70,6 +70,13 @@ install -D -m 0644 packaging/el/sysusers.conf %{buildroot}%{_sysusersdir}/%{name
 %{_sysusersdir}/%{name}.conf
 
 %changelog
+* Thu Dec 31 2026 kata-cephfs maintainers - 0.2.6-1
+- Close files that were not used lately instead of failing at a million
+- MAX_FILES sets how many stay open
+- Have the broker itself check that new names are free and that attributes may
+  be read, and keep quotas in force whatever the guest forgets
+- Refuse the htcondor option if the job does not run as the volume's user
+
 * Thu Dec 31 2026 kata-cephfs maintainers - 0.2.5-1
 - Add the MAX_FILES setting for shares
 - Add the htcondor option, which has HTCondor run a job again if CephFS failed

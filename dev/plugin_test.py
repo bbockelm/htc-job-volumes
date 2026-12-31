@@ -163,13 +163,13 @@ def test_sandboxed_broker_moves_data():
     wait("volume gone", lambda: gone("d1"))
 
 
-def job(name, *opts, command="exit 0", nested=False, label="True", during=lambda: None):
+def job(name, *opts, command="exit 0", nested=False, label="True", owner=1001, during=lambda: None):
     """Run a container the way HTCondor does; return what its starter would find."""
     slot = f"/execute/dir_{name}"
     scratch = slot + "/scratch" if nested else slot
     os.makedirs(scratch)
     open(scratch + "/.job.ad", "w").close()
-    os.chown(scratch, 1001, 1001)
+    os.chown(scratch, owner, owner)
     run("docker", "create", "--name", name, "--label", f"org.htcondorproject={label}", "--volume", f"{slot}:{slot}",
         "--workdir", scratch, "--user", "1001:1001", "--mount", mount(name, "share=SHARED", "user=alice", "htcondor=true", *opts),
         IMAGE, "sh", "-c", f"while [ ! -e go ]; do sleep 0.1; done; {command}")
@@ -208,6 +208,8 @@ def test_htcondor_learns_of_failures():
     wait("volumes gone", lambda: gone("h3") and gone("h4") and gone("h5"))
     code, _, out = job("h6", label="other")
     assert code != 0 and "is not used by an HTCondor job" in out, out
+    code, _, out = job("h8", owner=1002)
+    assert code != 0 and "the job runs as user 1002, not as alice" in out, out
 
 
 def test_share_settings():
@@ -216,7 +218,7 @@ def test_share_settings():
     args, _ = process("v5")
     for a in ("client_readahead_max_bytes=67108864", "client_readahead_max_periods=0"):
         assert f"--ceph-option={a}" in args, (a, args)
-    assert "--max-nodes=3000000" in args, args
+    assert "--max-open-nodes=3000000" in args, args
     run("docker", "rm", "-f", "c1")
     wait("broker gone", lambda: gone("v5"))
 

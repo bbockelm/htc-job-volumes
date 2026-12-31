@@ -18,6 +18,8 @@ import time
 XATTR = "--xattr" in sys.argv
 # As on a host that does not let the router use a user namespace.
 NO_USERNS = "--no-userns" in sys.argv
+# The brokers can keep hardly any file open, and have to find them again.
+FEW_OPEN = ["--max-open-nodes", "20", "--ceph-option", "client_cache_size=1"] if "--few-open" in sys.argv else []
 BIN = os.environ.get("BIN", "/work/target/debug")
 HERE = os.path.dirname(os.path.abspath(__file__))
 top = tempfile.mkdtemp(prefix="e2e-")
@@ -50,7 +52,7 @@ def broker(name, *args):
     p = subprocess.Popen(
         [BIN + "/cephfs-broker", "--placeholder", holder, *([] if "--root" in args else ["--root", "/shared"]), "--uid", "1001", "--gid", "1001", "--groups", "2000",
          "--id", "admin", "--keyring", "/etc/ceph/ceph.client.admin.keyring", "--fs", "cephfs",
-         "--run-as-uid", "990", "--run-as-gid", "990", *args], stdout=subprocess.PIPE, text=True)
+         "--run-as-uid", "990", "--run-as-gid", "990", *FEW_OPEN, *args], stdout=subprocess.PIPE, text=True)
     procs.append(p)
     assert p.stdout.readline() == "READY\n"
     return p, holder

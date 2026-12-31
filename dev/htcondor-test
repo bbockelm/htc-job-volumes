@@ -1,0 +1,16 @@
+#!/bin/sh
+# Run Docker universe jobs in a small HTCondor pool, configured as the README
+# says, with volumes from a throwaway cluster:
+#   dev/htcondor-test out/aarch64/kata-cephfs-0.2.6-1.el10.aarch64.rpm
+# With the package of Kata Containers as well, the jobs run in VMs and use the
+# volumes themselves; that needs what dev/kata-test needs. Without it, the test
+# takes the VM's place.
+set -e
+flavor=htcondor
+more='ARG EL
+RUN dnf -q -y install https://htcss-downloads.chtc.wisc.edu/repo/26.x/htcondor-release-current.el$EL.noarch.rpm && \
+    dnf -q -y --enablerepo=crb install condor && usermod -aG docker condor'
+. "$(dirname "$0")/el.sh"
+docker cp -q "$here/README.md" $id-el:/tmp/README.md
+[ -z "$2" ] || docker cp -q "$2" $id-el:/tmp/kata.rpm
+docker exec $id-el python3 /dev-scripts/htcondor_test.py

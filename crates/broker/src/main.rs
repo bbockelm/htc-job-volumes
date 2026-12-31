@@ -97,8 +97,14 @@ struct Opt {
     /// Bypass the guest page cache
     #[arg(long)]
     direct_io: bool,
-    #[arg(long, default_value_t = 1_000_000)]
+    /// Files, directories and links the guest may remember. Each takes about 100
+    /// bytes; the default is just below where the tables double again
+    #[arg(long, default_value_t = 14_000_000)]
     max_nodes: usize,
+    /// How many of those to keep open in libcephfs, at 2-3 KB each. The others
+    /// are opened again when they are used
+    #[arg(long, default_value_t = 250_000)]
+    max_open_nodes: usize,
     #[arg(long, default_value_t = 65_536)]
     max_handles: usize,
     /// Directories open at once; each holds part of its listing in memory
@@ -355,15 +361,16 @@ fn run(opt: Opt) -> Fallible<()> {
     let mount = setup
         .mount(opt.fs.as_deref(), &opt.root, opt.uid, opt.gid, &opt.groups)
         .map_err(ceph("cannot mount CephFS"))?;
-    let limits = serve::Limits { nodes: opt.max_nodes, handles: opt.max_handles, dirs: opt.max_dirs };
+    let limits = serve::Limits { nodes: opt.max_nodes, open: opt.max_open_nodes, handles: opt.max_handles, dirs: opt.max_dirs };
     let mut groups = opt.groups.clone();
     groups.push(opt.gid);
     let mut root = mount.root().map_err(ceph("cannot open the root directory"))?;
+    let mut above = Vec::new();
     if let Some(path) = &opt.path {
-        root = serve::descend(root, path)?;
+        (root, above) = serve::descend(root, path)?;
     }
     let broker = Arc::new(
-        serve::Broker::new(mount, root, opt.read_only, opt.uid, groups, limits, opt.show)
+        serve::Broker::new(mount, (root, above), opt.read_only, opt.uid, groups, limits, opt.show)
             .map_err(ceph("cannot open the root directory"))?,
     );
     mounted();

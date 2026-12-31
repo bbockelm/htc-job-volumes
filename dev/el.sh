@@ -1,9 +1,11 @@
 # Sourced by the tests that need Docker and systemd on Enterprise Linux, with the
 # package's path as $1. Starts a throwaway cluster in $id-ceph and an EL host of
-# the package's version in $id-el; both go away on exit.
+# the package's version in $id-el; both go away on exit. $more adds lines to the
+# host's Dockerfile, and $flavor names the result.
 rpm=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 here=$(cd "$(dirname "$0")/.." && pwd)
 id=kcfs-plugin-$$
+flavor=${flavor:-docker}
 el=$(expr "$rpm" : '.*\.el\([0-9]*\)\.')
 cleanup() {
 	docker rm -f -v $id-ceph $id-el >/dev/null 2>&1 || true
@@ -13,7 +15,7 @@ trap cleanup EXIT
 docker network create $id >/dev/null
 docker run -d --init --name $id-ceph --network $id --ulimit nofile=1048576 --shm-size 1g \
 	-v "$here":/work:ro kata-cephfs-dev sleep 1800 >/dev/null
-docker build -q -t kata-cephfs-el$el-docker --build-arg EL=$el - >/dev/null <<'DOCKERFILE'
+{ cat <<'DOCKERFILE'; echo "$more"; } | docker build -q -t kata-cephfs-el$el-$flavor --build-arg EL=$el - >/dev/null
 ARG EL
 FROM debian:trixie-slim AS qemu
 RUN apt-get -qq update && apt-get -qq install -y --no-install-recommends qemu-system-x86 >/dev/null 2>&1
@@ -27,7 +29,7 @@ RUN dnf -q -y install epel-release centos-release-ceph-tentacle && \
 CMD ["/sbin/init"]
 DOCKERFILE
 # Privileged, for Docker inside Docker.
-docker run -d --name $id-el --network $id --privileged --cgroupns private --shm-size 4g -v /var/lib/docker -v /var/lib/containerd \
-	-v "$here/dev":/dev-scripts:ro -v "$rpm":/tmp/kata-cephfs.rpm:ro kata-cephfs-el$el-docker >/dev/null
+docker run -d --name $id-el --hostname ep.example.test --network $id --privileged --cgroupns private --shm-size 4g -v /var/lib/docker -v /var/lib/containerd \
+	-v "$here/dev":/dev-scripts:ro -v "$rpm":/tmp/kata-cephfs.rpm:ro kata-cephfs-el$el-$flavor >/dev/null
 docker exec $id-ceph sh -c 'dev/ceph-start && python3 dev/populate.py' >/dev/null 2>&1
 docker exec $id-ceph tar c -C /etc ceph | docker exec -i $id-el tar x -C /etc

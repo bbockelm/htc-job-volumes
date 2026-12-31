@@ -30,8 +30,9 @@ impl Broker {
         std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o755)).unwrap();
         let id = uid.to_string();
         let mut child = Command::new(env!("CARGO_BIN_EXE_cephfs-broker"))
-            .args(["--uid", &id, "--gid", &id, "--id", "admin", "--fs", "cephfs"])
-            .args(["--keyring", "/etc/ceph/ceph.client.admin.keyring"])
+            .args(["--uid", &id, "--gid", &id, "--fs", "cephfs"])
+            .args(if extra.contains(&"--id") { &[][..] } else { &["--id", "admin"][..] })
+            .args(if extra.contains(&"--keyring") { &[][..] } else { &["--keyring", "/etc/ceph/ceph.client.admin.keyring"][..] })
             .args(["--run-as-uid", RUN_AS, "--run-as-gid", RUN_AS])
             .arg("--placeholder")
             .arg(&dir)
@@ -547,6 +548,222 @@ fn nodes_follow_inodes_and_lookups() {
     c.walk("alice/nodes");
 }
 
+/// How long libcephfs may take to trim its cache.
+const TRIM_TIME: Duration = Duration::from_secs(3);
+
+/// Keep few inodes open, and have libcephfs itself remember next to nothing.
+const FORGETFUL: [&str; 4] = ["--max-open-nodes", "4", "--ceph-option", "client_cache_size=1"];
+
+/// The broker keeps few inodes open and has to find the others again.
+#[test]
+#[ignore = "needs a cluster"]
+fn closed_nodes_are_opened_again() {
+    // Also with a key that is good for one directory only.
+    let caps = ["mon", "allow r", "osd", "allow rw", "mds", "allow rw path=/shared/alice"];
+    let keyring = "/tmp/alice.keyring";
+    let made = Command::new("ceph").args(["auth", "get-or-create", "client.alice"]).args(caps).args(["-o", keyring]).output();
+    assert!(made.unwrap().status.success());
+    for (name, extra) in [
+        ("whole", &["--path", "alice"][..]),
+        ("limited", &["--root", "/shared/alice", "--id", "alice", "--keyring", keyring][..]),
+    ] {
+        let file = |i: usize| format!("content {i}").into_bytes();
+        // Another client makes them: libcephfs keeps what is new.
+        let maker = Broker::start(ALICE, extra);
+        let m = maker.connect();
+        let top = m.dir(ROOT_NODE, name);
+        let dirs: Vec<_> = (0..12).map(|i| m.dir(top, &format!("d{i}"))).collect();
+        for i in 0..60 {
+            m.put(dirs[i % 12], &format!("f{i}"), &file(i));
+        }
+        drop((m, maker));
+        let b = Broker::start(ALICE, &[extra, &FORGETFUL].concat());
+        let c = b.connect();
+        let top = c.walk(name);
+        let dirs: Vec<_> = (0..12).map(|i| c.look(top, &format!("d{i}")).unwrap().0).collect();
+        let files: Vec<_> = (0..60).map(|i| c.look(dirs[i % 12], &format!("f{i}")).unwrap().0).collect();
+        std::thread::sleep(TRIM_TIME);
+        for (i, &node) in files.iter().enumerate() {
+            let Reply::Attr(attr) = c.call(&Request::Getattr { node }).unwrap() else { panic!() };
+            assert_eq!((attr.size, attr.uid), (file(i).len() as u64, ALICE));
+            let fh = c.open(node, libc::O_RDONLY).unwrap();
+            assert_eq!(c.get(fh, 0, 100), file(i));
+            c.call(&Request::Release { fh }).unwrap();
+            // Its number stays the same, whichever way it comes back.
+            assert_eq!(c.look(dirs[i % 12], &format!("f{i}")).unwrap().0, node);
+        }
+        // Changes go to the right file, and so do names.
+        let set = SetAttr { valid: SET_MODE, mode: 0o600, ..SetAttr::default() };
+        c.call(&Request::Setattr { node: files[7], set, fh: None }).unwrap();
+        assert_eq!(c.look(dirs[7], "f7").unwrap().1.mode & 0o777, 0o600);
+        let (parent, newparent) = (dirs[8], dirs[9]);
+        c.call(&Request::Rename { parent, name: b"f8".to_vec(), newparent, newname: b"moved".to_vec() }).unwrap();
+        assert_eq!(c.look(dirs[9], "moved").unwrap().0, files[8]);
+        let fh = c.open(files[8], libc::O_RDWR).unwrap();
+        c.call(&Request::Write { fh, off: 0, len: 5, append: false, delayed: false }).unwrap();
+        for req in [Request::Flush { fh }, Request::Fsync { fh, datasync: false }, Request::Release { fh }] {
+            c.call(&req).unwrap();
+        }
+
+        // What we delete stays until the guest is done with it. Like the guest,
+        // look for it first, which opens it.
+        c.look(dirs[1], "f1").unwrap();
+        c.call(&Request::Unlink { parent: dirs[1], name: b"f1".to_vec() }).unwrap();
+        let empty = c.dir(top, "empty");
+        c.call(&Request::Rmdir { parent: top, name: b"empty".to_vec() }).unwrap();
+        for node in files.iter().skip(2).copied() {
+            c.call(&Request::Getattr { node }).unwrap();
+        }
+        // Long enough for Ceph to clean up, were they closed.
+        std::thread::sleep(Duration::from_secs(4));
+        for node in [files[1], empty] {
+            let Reply::Attr(attr) = c.call(&Request::Getattr { node }).unwrap() else { panic!() };
+            assert_eq!(attr.nlink, 0);
+        }
+
+        // A file that another client deletes is gone once Ceph has cleaned up.
+        let other = Broker::start(ALICE, &[]);
+        let o = other.connect();
+        let parent = o.walk(&format!("alice/{name}/d2"));
+        o.call(&Request::Unlink { parent, name: b"f2".to_vec() }).unwrap();
+        if let Err(e) = c.open(files[2], libc::O_RDONLY) {
+            assert_eq!(e.raw_os_error(), Some(libc::ESTALE));
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a cluster"]
+fn quotas_hold_below_closed_directories() {
+    let b = Broker::start(ALICE, &[&["--path", "tight"][..], &FORGETFUL].concat());
+    // Ceph compares each write with a use that it learns of late.
+    let grow = |c: &Client, node, off| {
+        let fh = c.open(node, libc::O_RDWR).unwrap();
+        let r = c.call(&Request::Write { fh, off, len: 1, append: false, delayed: false });
+        c.call(&Request::Release { fh }).unwrap();
+        r
+    };
+    let c = b.connect();
+    let deep = c.dir(c.dir(ROOT_NODE, "deep"), "deeper");
+    let node = c.put(deep, "big", b"");
+    for i in 0..20 {
+        c.put(deep, &format!("f{i}"), b"");
+    }
+    grow(&c, node, 1000).unwrap();
+    assert_eq!(errno(grow(&c, node, 9 << 20)), libc::EDQUOT);
+
+    // The same where the quota is not on the root but on a directory below it.
+    let b = Broker::start(ALICE, &FORGETFUL);
+    let c = b.connect();
+    let deep = c.walk("tight/deep/deeper");
+    let node = c.look(deep, "big").unwrap().0;
+    let elsewhere = c.dir(c.walk("alice"), "elsewhere");
+    for i in 0..40 {
+        c.dir(elsewhere, &format!("d{i}"));
+    }
+    std::thread::sleep(TRIM_TIME);
+    grow(&c, node, 2000).unwrap();
+    assert_eq!(errno(grow(&c, node, 9 << 20)), libc::EDQUOT);
+}
+
+/// The guest may keep a file open and forget how it got there.
+#[test]
+#[ignore = "needs a cluster"]
+fn quotas_hold_below_forgotten_directories() {
+    let b = Broker::start(ALICE, &FORGETFUL);
+    let c = b.connect();
+    let small = c.look(ROOT_NODE, "limited").unwrap().0;
+    let dir = c.dir(small, "dir");
+    let node = c.put(dir, "big", b"");
+    let fh = c.open(node, libc::O_RDWR).unwrap();
+    let write = |off| c.call(&Request::Write { fh, off, len: 1, append: false, delayed: false });
+    write(1000).unwrap();
+    assert_eq!(errno(write(9 << 20)), libc::EDQUOT);
+    c.call(&Request::Forget { nodes: vec![(node, 100), (dir, 100), (small, 100)] }).unwrap();
+    let elsewhere = c.dir(c.walk("alice"), "forgotten");
+    for i in 0..40 {
+        c.dir(elsewhere, &format!("d{i}"));
+    }
+    std::thread::sleep(TRIM_TIME);
+    assert_eq!(errno(write(9 << 20)), libc::EDQUOT);
+}
+
+#[test]
+#[ignore = "needs a cluster"]
+fn taken_names_stay_as_they_are() {
+    let b = Broker::start(ALICE, &["--path", "alice"]);
+    let c = b.connect();
+    let top = c.dir(ROOT_NODE, "taken");
+    let whole = Broker::start(ALICE, &[]);
+    let w = whole.connect();
+    let drop_dir = w.walk("drop");
+    let file = c.put(top, "file", b"");
+    c.dir(top, "dir");
+    for (name, target) in [("near", "nothing"), ("up", "../../drop/new"), ("far", "/drop/new"), ("top", "/shared/drop/new"), ("loop", "loop")] {
+        c.call(&Request::Symlink { parent: top, name: name.into(), target: target.into() }).unwrap();
+    }
+    let make = |name: &str| {
+        let (parent, name) = (top, name.as_bytes().to_vec());
+        [
+            Request::Mkdir { parent, name: name.clone(), mode: 0o755 },
+            Request::Mknod { parent, name: name.clone(), mode: libc::S_IFREG | 0o644 },
+            Request::Mknod { parent, name: name.clone(), mode: libc::S_IFIFO | 0o644 },
+            Request::Symlink { parent, name: name.clone(), target: b"x".to_vec() },
+            Request::Link { node: file, newparent: parent, newname: name.clone() },
+            Request::Create { parent, name, mode: 0o644, flags: (libc::O_RDWR | libc::O_EXCL) as u32 },
+        ]
+    };
+    for name in ["file", "dir", "near", "up", "far", "top", "loop"] {
+        for req in make(name) {
+            assert_eq!(errno(c.call(&req)), libc::EEXIST, "{req:?}");
+        }
+    }
+    assert_eq!(errno(c.look(top, "nothing")), libc::ENOENT);
+    assert_eq!(errno(w.look(drop_dir, "new")), libc::ENOENT);
+
+    // Nor when the name is taken at the same moment.
+    std::thread::scope(|s| {
+        let names = || (0..150).map(|i| format!("race{i}").into_bytes());
+        s.spawn(move || {
+            let c = &c;
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    for name in names() {
+                        let target = b"../../drop/new".to_vec();
+                        let _ = c.call(&Request::Symlink { parent: top, name, target });
+                    }
+                });
+                s.spawn(|| {
+                    for name in names() {
+                        let _ = c.call(&Request::Mkdir { parent: top, name, mode: 0o755 });
+                    }
+                });
+            });
+        });
+    });
+    assert_eq!(errno(w.look(drop_dir, "new")), libc::ENOENT);
+}
+
+/// These cannot be found again, so they stay open and count towards a limit.
+#[test]
+#[ignore = "needs a cluster"]
+fn snapshots_stay_open() {
+    let b = Broker::start(ALICE, &["--root", "/projects", "--max-open-nodes", "6", "--lanes", "1"]);
+    let c = b.connect();
+    let live = c.walk("hers/file");
+    let old = c.walk(".snap/all");
+    let nodes: Vec<_> = ["hers/file", "open/file", "note"].map(|p| p.split('/').fold(old, |n, f| c.look(n, f).unwrap().0)).into();
+    let fh = c.open(live, libc::O_RDWR).unwrap();
+    c.call(&Request::Write { fh, off: 0, len: 50, append: false, delayed: false }).unwrap();
+    c.call(&Request::Release { fh }).unwrap();
+    for (node, text) in nodes.iter().zip(["hers", "open", "note"]) {
+        let fh = c.open(*node, libc::O_RDONLY).unwrap();
+        assert_eq!(c.get(fh, 0, 100), text.as_bytes());
+    }
+    let all = (0..300).find_map(|i| c.look(old, &format!("closed-{i:03}")).err());
+    assert_eq!(all.unwrap().raw_os_error(), Some(libc::ENFILE));
+}
+
 #[test]
 #[ignore = "needs a cluster"]
 fn read_only_refuses_changes() {
@@ -589,6 +806,26 @@ fn xattrs_are_limited_to_user_names() {
     assert_eq!(c.call(&list).unwrap(), Reply::Bytes(b"user.colour\0".to_vec()));
     for name in ["trusted.x", "security.capability", "ceph.quota.max_bytes", "system.posix_acl_access"] {
         assert_eq!(errno(set(name, b"1")), libc::EOPNOTSUPP, "{name}");
+    }
+    let set_mode = |mode| {
+        let set = SetAttr { valid: SET_MODE, mode, ..SetAttr::default() };
+        c.call(&Request::Setattr { node, set, fh: None }).unwrap();
+    };
+    set_mode(0o200);
+    assert_eq!(errno(get("user.colour", 100)), libc::EACCES);
+    set_mode(0o600);
+    // They are part of the contents, so not for all who can find the file.
+    let bob = Broker::start(BOB, &[]);
+    let o = bob.connect();
+    for (path, want) in [("private", None), ("public", Some(b"note".to_vec())), ("acl-alice", Some(b"note".to_vec()))] {
+        let (name, value) = (b"user.note".to_vec(), b"note".to_vec());
+        let path = format!("bob-open/{path}");
+        o.call(&Request::Setxattr { node: o.walk(&path), name: name.clone(), value, flags: 0 }).unwrap();
+        let got = c.call(&Request::Getxattr { node: c.walk(&path), name, size: 100 });
+        match want {
+            Some(value) => assert_eq!(got.unwrap(), Reply::Bytes(value)),
+            None => assert_eq!(errno(got), libc::EACCES),
+        }
     }
     c.call(&Request::Removexattr { node, name: b"user.colour".to_vec() }).unwrap();
     assert_eq!(errno(get("user.colour", 0)), libc::ENODATA);

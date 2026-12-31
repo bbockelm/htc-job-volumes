@@ -1,25 +1,84 @@
 //! Request handling. Everything in a `Request` is untrusted.
 
 use cephfs_proto::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::io::{Error, Result};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use crate::ceph::{Dir, File, Found, Inode, Mount, Vino};
+use crate::ceph::{Dir, File, Found, Inode, Mount, Vino, NO_SNAPSHOT};
 use crate::outcome;
 
+/// An inode that the guest remembers. There can be many, so it is kept small.
 struct Node {
-    inode: Arc<Inode>,
+    /// `None` if it has to be opened again first.
+    inode: Option<Arc<Inode>>,
     vino: Vino,
     refs: u64,
+    kind: u32,
+    /// Whether it was used since it last came up for closing.
+    used: bool,
 }
 
 #[derive(Default)]
 struct Nodes {
     by_id: HashMap<u64, Node>,
     by_vino: HashMap<Vino, u64>,
+    /// How many nodes are open.
+    open: usize,
+    /// Those that may be closed, the next one first. Can name some that are gone,
+    /// and leaves out one that is being looked at.
+    queue: VecDeque<u64>,
+}
+
+impl Nodes {
+    fn opened(&mut self, id: u64, vino: Vino) {
+        self.open += 1;
+        if vino.1 != NO_SNAPSHOT {
+            return;
+        }
+        self.queue.push_back(id);
+        if self.queue.len() > 2 * self.open + 1024 {
+            let by_id = &self.by_id;
+            self.queue.retain(|id| by_id.get(id).is_some_and(|n| n.inode.is_some()));
+        }
+    }
+
+    /// Find a node that was not used lately, if more than `max` are open. Say
+    /// with `decided` whether to close it.
+    fn unused(&mut self, max: usize) -> Option<(u64, Arc<Inode>)> {
+        while self.open > max {
+            let id = self.queue.pop_front()?;
+            let Some(node) = self.by_id.get_mut(&id) else { continue };
+            if std::mem::take(&mut node.used) {
+                self.queue.push_back(id);
+            } else if let Some(inode) = &node.inode {
+                return Some((id, inode.clone()));
+            }
+        }
+        None
+    }
+
+    /// Close a node from `unused`, unless it was used after all.
+    fn decided(&mut self, id: u64, close: bool) {
+        let Some(node) = self.by_id.get_mut(&id).filter(|n| n.inode.is_some()) else { return };
+        if close && !node.used {
+            node.inode = None;
+            self.open -= 1;
+        } else {
+            self.queue.push_back(id);
+        }
+    }
+
+    /// Give a node its inode, unless it is gone or has one again.
+    fn reopened(&mut self, id: u64, inode: Arc<Inode>) {
+        if let Some(node) = self.by_id.get_mut(&id).filter(|n| n.inode.is_none()) {
+            node.inode = Some(inode);
+            let vino = node.vino;
+            self.opened(id, vino);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -31,6 +90,9 @@ enum Handle {
 
 pub struct Limits {
     pub nodes: usize,
+    /// Nodes to keep open. Some cannot be closed, so there can be more, up to
+    /// MAX_OPEN times as many.
+    pub open: usize,
     pub handles: usize,
     /// Directory handles, which also count as handles, hold a listing each.
     pub dirs: usize,
@@ -45,7 +107,14 @@ struct Handles {
 pub struct Broker {
     mount: Arc<Mount>,
     root: Arc<Inode>,
+    /// The directories on the way to the root, for the quotas they may have.
+    _above: Vec<Inode>,
     nodes: Mutex<Nodes>,
+    /// Directories with a quota that the guest has forgotten, but may still have
+    /// files open in. Only an administrator can set one, so there are not many.
+    quotas: Mutex<HashMap<Vino, Arc<Inode>>>,
+    /// Held to change what a name in a directory stands for; see `vacant`.
+    names: [RwLock<()>; 64],
     handles: RwLock<Handles>,
     next: AtomicU64,
     read_only: bool,
@@ -99,6 +168,8 @@ impl Show {
     }
 }
 
+const MAX_OPEN: usize = 4;
+
 /// One lane's shared memory, LANE_BUF bytes.
 pub struct Buf(pub *mut u8);
 unsafe impl Send for Buf {}
@@ -121,12 +192,17 @@ fn component(name: Vec<u8>) -> Result<CString> {
 
 /// Find the directory `path` names below `top` as the job's user would: each
 /// directory on the way must let that user through, and links are refused.
-pub fn descend(top: Inode, path: &str) -> std::result::Result<Inode, String> {
-    path.split('/').try_fold(top, |dir, name| {
+///
+/// Returns also the directories on the way there.
+pub fn descend(top: Inode, path: &str) -> std::result::Result<(Inode, Vec<Inode>), String> {
+    path.split('/').try_fold((top, Vec::new()), |(dir, mut above), name| {
         let explain = |why: String| format!("cannot open {path:?} in the share: {name:?}: {why}");
         let found = component(name.into()).and_then(|n| dir.lookup(&n)).map_err(|e| explain(e.to_string()))?;
         match found.inode.kind() {
-            libc::S_IFDIR => Ok(found.inode),
+            libc::S_IFDIR => {
+                above.push(dir);
+                Ok((found.inode, above))
+            }
             libc::S_IFLNK => Err(explain("symbolic links are not followed".into())),
             _ => Err(explain(Error::from_raw_os_error(libc::ENOTDIR).to_string())),
         }
@@ -169,7 +245,7 @@ impl Broker {
     /// Serve `root`, a directory of `mount`.
     pub fn new(
         mount: Arc<Mount>,
-        root: Inode,
+        (root, above): (Inode, Vec<Inode>),
         read_only: bool,
         uid: u32,
         groups: Vec<u32>,
@@ -182,7 +258,10 @@ impl Broker {
         let broker = Broker {
             mount,
             root: Arc::new(root),
+            _above: above,
             nodes: Mutex::default(),
+            quotas: Mutex::default(),
+            names: std::array::from_fn(|_| RwLock::default()),
             handles: RwLock::default(),
             next: AtomicU64::new(ROOT_NODE + 1),
             read_only,
@@ -202,17 +281,48 @@ impl Broker {
         let (_, vino) = inode.getattr()?;
         let mut fresh = Nodes::default();
         fresh.by_vino.insert(vino, ROOT_NODE);
-        fresh.by_id.insert(ROOT_NODE, Node { inode, vino, refs: 1 });
+        // Not in the queue, so it stays open.
+        let kind = inode.kind();
+        fresh.by_id.insert(ROOT_NODE, Node { inode: Some(inode), vino, refs: 1, kind, used: false });
         let old = std::mem::replace(&mut *self.nodes.lock().unwrap(), fresh);
+        drop(old);
+        let old = std::mem::take(&mut *self.quotas.lock().unwrap());
         drop(old);
         Ok(())
     }
 
     fn node(&self, id: u64) -> Result<Arc<Inode>> {
-        match self.nodes.lock().unwrap().by_id.get(&id) {
-            Some(n) => Ok(n.inode.clone()),
-            None => err(libc::ESTALE),
+        let mut nodes = self.nodes.lock().unwrap();
+        let Some(node) = nodes.by_id.get_mut(&id) else { return err(libc::ESTALE) };
+        node.used = true;
+        if let Some(inode) = &node.inode {
+            return Ok(inode.clone());
         }
+        let (vino, kind) = (node.vino, node.kind);
+        drop(nodes);
+        let inode = self.mount.reopen(vino, kind).map_err(|e| match e.raw_os_error() {
+            // Deleted, or moved to where our key does not reach.
+            Some(libc::ENOENT | libc::EACCES | libc::EPERM) => Error::from_raw_os_error(libc::ESTALE),
+            _ => e,
+        })?;
+        let inode = Arc::new(inode);
+        self.nodes.lock().unwrap().reopened(id, inode.clone());
+        self.close_unused();
+        Ok(inode)
+    }
+
+    /// Close nodes until few enough are open. This may have to ask Ceph about
+    /// each, so it stops early if they turn out to be needed.
+    fn close_unused(&self) {
+        for _ in 0..4 {
+            let Some((id, inode)) = self.nodes.lock().unwrap().unused(self.limits.open) else { return };
+            let close = inode.can_reopen();
+            self.nodes.lock().unwrap().decided(id, close);
+        }
+    }
+
+    fn full(&self, nodes: &Nodes, extra: usize) -> bool {
+        nodes.by_id.len() >= self.limits.nodes + extra || nodes.open >= self.limits.open * MAX_OPEN + extra
     }
 
     /// A node that names can be looked up in.
@@ -262,10 +372,35 @@ impl Broker {
 
     /// A directory about to get a new entry, once there is room to remember it.
     fn growing(&self, id: u64) -> Result<Arc<Inode>> {
-        if self.nodes.lock().unwrap().by_id.len() >= self.limits.nodes {
+        if self.full(&self.nodes.lock().unwrap(), 0) {
             return err(libc::ENFILE);
         }
         self.changing(id)
+    }
+
+    fn names(&self, parent: &Inode) -> &RwLock<()> {
+        &self.names[parent.address() / 64 % self.names.len()]
+    }
+
+    /// For requests that can give a name to a symbolic link.
+    fn renaming(&self, parent: &Inode) -> RwLockWriteGuard<'_, ()> {
+        self.names(parent).write().unwrap()
+    }
+
+    /// For other requests that make something.
+    fn naming(&self, parent: &Inode) -> RwLockReadGuard<'_, ()> {
+        self.names(parent).read().unwrap()
+    }
+
+    /// Fail if the name is taken. libcephfs does not promise to do that for all
+    /// that it makes, in particular where the name is a symbolic link's. The
+    /// caller keeps the job from changing that in between.
+    fn vacant(&self, parent: &Inode, name: CString) -> Result<CString> {
+        match parent.lookup(&name) {
+            Ok(_) => err(libc::EEXIST),
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(name),
+            Err(e) => Err(e),
+        }
     }
 
     /// Mode for a new file. As on a local filesystem, a user cannot make a
@@ -302,18 +437,28 @@ impl Broker {
         if let Some(&id) = nodes.by_vino.get(&found.vino) {
             let node = nodes.by_id.get_mut(&id).unwrap();
             node.refs += 1;
-            // `found.inode` is an extra reference; release it unlocked.
+            node.used = true;
+            // Unless it was closed, this is one reference too many; release it
+            // unlocked.
+            let extra = Arc::new(found.inode);
+            nodes.reopened(id, extra.clone());
             drop(nodes);
+            drop(extra);
+            self.close_unused();
             return Ok((id, found.attr));
         }
         // Requests that ran at the same time may each have found the last place.
-        if nodes.by_id.len() >= self.limits.nodes + MAX_LANES {
+        if self.full(&nodes, MAX_LANES) {
             drop(nodes);
             return err(libc::ENFILE);
         }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         nodes.by_vino.insert(found.vino, id);
-        nodes.by_id.insert(id, Node { inode: Arc::new(found.inode), vino: found.vino, refs: 1 });
+        let (kind, inode) = (found.inode.kind(), Some(Arc::new(found.inode)));
+        nodes.by_id.insert(id, Node { inode, vino: found.vino, refs: 1, kind, used: true });
+        nodes.opened(id, found.vino);
+        drop(nodes);
+        self.close_unused();
         Ok((id, found.attr))
     }
 
@@ -334,12 +479,17 @@ impl Broker {
                 if node.refs == 0 {
                     let node = nodes.by_id.remove(&id).unwrap();
                     nodes.by_vino.remove(&node.vino);
+                    nodes.open -= node.inode.is_some() as usize;
                     dead.push(node);
                 }
             }
         }
         drop(nodes);
-        drop(dead);
+        for node in dead {
+            if let Some(inode) = node.inode.filter(|i| i.has_quota()) {
+                self.quotas.lock().unwrap().insert(node.vino, inode);
+            }
+        }
     }
 
     fn add(&self, handle: Handle) -> Result<u64> {
@@ -366,6 +516,7 @@ impl Broker {
     pub fn close_all(&self) -> Arc<Mount> {
         *self.handles.write().unwrap() = Handles::default();
         *self.nodes.lock().unwrap() = Nodes::default();
+        self.quotas.lock().unwrap().clear();
         self.mount.clone()
     }
 
@@ -483,7 +634,10 @@ impl Broker {
                     return err(libc::ENAMETOOLONG);
                 }
                 let target = CString::new(target).or_else(|_| err(libc::EINVAL))?;
-                return self.entry(self.growing(parent)?.symlink(&component(name)?, &target)?);
+                let parent = self.growing(parent)?;
+                let _names = self.renaming(&parent);
+                let name = self.vacant(&parent, component(name)?)?;
+                return self.entry(parent.symlink(&name, &target)?);
             }
             R::Mknod { parent, name, mode } => {
                 // No block devices. Character device 0:0 marks a deleted file in
@@ -493,16 +647,23 @@ impl Broker {
                 }
                 let parent = self.growing(parent)?;
                 let mode = self.file_mode(&parent, mode)?;
-                return self.entry(parent.mknod(&component(name)?, mode)?);
+                let _names = self.naming(&parent);
+                let name = self.vacant(&parent, component(name)?)?;
+                return self.entry(parent.mknod(&name, mode)?);
             }
             R::Mkdir { parent, name, mode } => {
-                return self.entry(self.growing(parent)?.mkdir(&component(name)?, mode & 0o7777)?);
+                let parent = self.growing(parent)?;
+                let _names = self.naming(&parent);
+                let name = self.vacant(&parent, component(name)?)?;
+                return self.entry(parent.mkdir(&name, mode & 0o7777)?);
             }
             R::Unlink { parent, name } => self.changing(parent)?.unlink(&component(name)?)?,
             R::Rmdir { parent, name } => self.changing(parent)?.rmdir(&component(name)?)?,
             R::Rename { parent, name, newparent, newname } => {
                 let to = self.changing(newparent)?;
-                self.changing(parent)?.rename(&component(name)?, &to, &component(newname)?)?;
+                let from = self.changing(parent)?;
+                let _names = self.renaming(&to);
+                from.rename(&component(name)?, &to, &component(newname)?)?;
             }
             R::Link { node, newparent, newname } => {
                 let (parent, name) = (self.changing(newparent)?, component(newname)?);
@@ -510,6 +671,8 @@ impl Broker {
                 if node.is_dir() {
                     return err(libc::EPERM);
                 }
+                let _names = self.renaming(&parent);
+                let name = self.vacant(&parent, name)?;
                 node.link(&parent, &name)?;
                 return self.entry(parent.lookup(&name)?);
             }
@@ -599,7 +762,9 @@ impl Broker {
                     return err(libc::ENODATA);
                 }
                 let mut value = vec![0; (size as usize).min(MAX_XATTR)];
-                let n = self.node(node)?.getxattr(&xattr_name(name)?, &mut value)?;
+                let node = self.node(node)?;
+                node.check_readable(self.uid)?;
+                let n = node.getxattr(&xattr_name(name)?, &mut value)?;
                 if size == 0 {
                     return Ok(Reply::Count(n as u64));
                 }

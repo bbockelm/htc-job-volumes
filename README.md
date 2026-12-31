@@ -45,7 +45,7 @@ STAGING_CEPH_KEYRING = /etc/ceph/ceph.client.staging.keyring
 Shares can also set `STAGING_CEPH_CONF` and `STAGING_CEPH_FS`, and:
 
 - `STAGING_READAHEAD_MB`: how far Ceph reads ahead of a job that reads a file in order. Ceph's own default is normally 16 MB; 64 can be faster on hard drives.
-- `STAGING_MAX_FILES`: how many files a VM can keep in its cache of names and attributes, by default 1000000. Each takes about 3 KB of the broker's memory, so raise `--memory-max` (below) along with it.
+- `STAGING_MAX_FILES`: how many files the broker keeps open for a VM, by default 250000. Each takes about 3 KB of its memory. Beyond that, it closes files that were not used lately and opens them again when needed, which takes one more request to Ceph.
 
 Then enable the plugin. Docker does not need a restart.
 
@@ -82,7 +82,7 @@ CEPH_HOME = strcat(substr($(CEPH_USER), 0, 1), "/", $(CEPH_USER))
 
 DOCKER_VOLUMES = $(DOCKER_VOLUMES) CEPH_STAGING
 DOCKER_MOUNT_VOLUMES = $(DOCKER_MOUNT_VOLUMES) CEPH_STAGING
-DOCKER_VOLUME_DIR_CEPH_STAGING = strcat("staging_", splitSlotName(MY.Name)[0], "_", TARGET.ClusterId, "_", TARGET.ProcId, ":/staging/", $(CEPH_HOME))
+DOCKER_VOLUME_DIR_CEPH_STAGING = strcat("staging_", splitSlotName(MY.Name)[0], "_", TARGET.ClusterId, "_", TARGET.ProcId, "_", time(), ":/staging/", $(CEPH_HOME))
 DOCKER_VOLUME_DIR_CEPH_STAGING_TYPE = volume
 DOCKER_VOLUME_DIR_CEPH_STAGING_MOUNT_OPTS = strcat("volume-nocopy,volume-driver=cephfs,volume-opt=share=STAGING,volume-opt=user=", $(CEPH_USER), ",volume-opt=htcondor=true,volume-opt=path=", $(CEPH_HOME))
 DOCKER_VOLUME_DIR_CEPH_STAGING_MOUNT_IF = (TARGET.UidDomain == "$(UID_DOMAIN)") && (TARGET.RunAsOwner =!= False) && (substr(strcat(".", MY.ClientMachine), -size(".$(UID_DOMAIN)")) == ".$(UID_DOMAIN)")
@@ -94,7 +94,7 @@ For a directory of projects, where each job should see only the ones that belong
 ```
 DOCKER_VOLUMES = $(DOCKER_VOLUMES) CEPH_PROJECTS
 DOCKER_MOUNT_VOLUMES = $(DOCKER_MOUNT_VOLUMES) CEPH_PROJECTS
-DOCKER_VOLUME_DIR_CEPH_PROJECTS = strcat("projects_", splitSlotName(MY.Name)[0], "_", TARGET.ClusterId, "_", TARGET.ProcId, ":/projects")
+DOCKER_VOLUME_DIR_CEPH_PROJECTS = strcat("projects_", splitSlotName(MY.Name)[0], "_", TARGET.ClusterId, "_", TARGET.ProcId, "_", time(), ":/projects")
 DOCKER_VOLUME_DIR_CEPH_PROJECTS_TYPE = volume
 DOCKER_VOLUME_DIR_CEPH_PROJECTS_MOUNT_OPTS = strcat("volume-nocopy,volume-driver=cephfs,volume-opt=share=PROJECTS,volume-opt=htcondor=true,volume-opt=show=user+group,volume-opt=user=", $(CEPH_USER))
 DOCKER_VOLUME_DIR_CEPH_PROJECTS_MOUNT_IF = $(DOCKER_VOLUME_DIR_CEPH_STAGING_MOUNT_IF)
@@ -102,19 +102,20 @@ DOCKER_VOLUME_DIR_CEPH_PROJECTS_MOUNT_IF = $(DOCKER_VOLUME_DIR_CEPH_STAGING_MOUN
 
 - `CEPH_USER` and `MOUNT_IF` follow the starter's own rules for running a job as its owner: the job comes from a machine in this `UID_DOMAIN` and did not turn off `RunAsOwner`. Without `MOUNT_IF`, a job from another domain would get the files of the local user with the same name. If you set `STARTER_ALLOW_RUNAS_OWNER`, add its condition.
 - Build these options only from attributes that users cannot set. A comma in a value would start another option, such as a different `user`.
+- `time()` gives each attempt of a job its own volumes. When an attempt fails, its container stays behind and keeps the names of its volumes in use.
 - If other volumes already mount all of `/staging` or `/projects`, turn them off for these jobs.
 - Kata sizes the VM from `--cpus`, which is the same for every job here. Without it, a job gets one CPU.
 
 ### When CephFS fails under a job
 
-A job may ignore errors from CephFS and exit with 0. With `htcondor=true`, the plugin checks each volume when the container exits. If something went wrong, it writes the reason to `.job_wrapper_failure` in the job's scratch directory. The starter then drops the results and puts the job back in the queue. It does this whatever the job's exit code, and without `USER_JOB_WRAPPER`. A file that a job wrapper has written is left alone.
+A job may ignore errors from CephFS and exit with 0. With `htcondor=true`, the plugin checks each volume when the container exits. If something went wrong, it writes the reason to `.job_wrapper_failure` in the job's scratch directory. The starter then drops the results and puts the job back in the queue. It does this whatever the job's exit code, and without `USER_JOB_WRAPPER`. The container does not start if the job runs as anyone but `user`. A file that a job wrapper has written is left alone.
 
 These count as failures:
 
 - The broker died.
 - The job got an I/O error, or Ceph dropped the broker.
 - Data was lost after the job closed the file, or did not reach Ceph within 45 seconds of the job's end (`--unmount-timeout`).
-- The job ran into `MAX_FILES`.
+- The broker ran out of room for open files (see [below](#behaviour-to-know-about)).
 
 Other errors, such as a missing file or no permission, are left to the job. So are a full filesystem and an exceeded quota, if a call to `write` or `fsync` returned the error. If it came later, or only from `close`, it counts as a failure: a process that exits closes its files too, and nobody sees the result.
 
@@ -124,6 +125,12 @@ To hold jobs that keep failing, on the access point:
 SYSTEM_PERIODIC_HOLD_NAMES = $(SYSTEM_PERIODIC_HOLD_NAMES) StarterErrors
 SYSTEM_PERIODIC_HOLD_StarterErrors = JobStatus == 1 && NumVacatesByReason.StarterError > 5
 SYSTEM_PERIODIC_HOLD_StarterErrors_REASON = strcat("Failed too often on execution points. Last: ", VacateReason)
+```
+
+The starter does not remove the container of a failed attempt. The startd does so when it starts; to do it sooner, run this now and then on the execution point:
+
+```sh
+docker container prune -f --filter label=org.htcondorproject=True --filter until=1h
 ```
 
 ## Use without Docker's plugin
@@ -146,7 +153,7 @@ Root in the guest can do no more in CephFS than the job's user can, because the 
 
 A guest that takes over `virtiofsd-ceph` gets no key and no network, and in CephFS still only what the job's user can do. Its sandbox holds it to the VM's shared directory, which includes the other directories mounted into the container. There it can read and change files of any owner, as Kata's own virtiofsd can. Where the host allows user namespaces, it is root only inside one, with no power over the rest of the host. Otherwise it logs `Continuing without a user namespace` and runs as the host's root with six capabilities.
 
-A guest that goes on to take over `cephfs-broker` gets the key. Ceph's path restrictions cover metadata only: with the usual `allow rw tag cephfs data=<fs>` capability, that key can read and write all file data in the filesystem. `path` does not limit the key either. Use a separate key for these volumes, limited to the needed pools or namespaces.
+A guest that goes on to take over `cephfs-broker` gets the key. Ceph's path restrictions cover metadata only: with the usual `allow rw tag cephfs data=<fs>` capability, that key can read and write all file data in the filesystem. `path` does not limit the key either. Use a separate key for these volumes, limited to the needed pools or namespaces. Give it no `s` flag, unless users should be able to make and delete snapshots through `.snap`.
 
 On the host, the broker is an unprivileged process that cannot start programs, change files by name, or signal other processes. systemd shows it a read-only system without home directories. Where the kernel has Landlock, it can read only system directories and its Ceph configuration; otherwise it logs `continuing without Landlock`. It can reach any network address. To allow only Ceph's networks, and DNS servers if `ceph.conf` uses names, add to the plugin's command line:
 
@@ -167,7 +174,7 @@ Root in the guest cannot make device files or set file capabilities in the conta
 - Appending finds the real end of the file even if another machine has moved it. As with `ceph-fuse`, two machines that append at the same instant can still overwrite each other's data.
 - A file opened with `O_APPEND` cannot be mapped with `MAP_SHARED` on older guest kernels.
 - POSIX ACLs that others have set are enforced, but the job cannot see or change them. The guest kernel checks the ordinary mode first, so an ACL cannot give a job more than the mode shows for its user and groups.
-- A VM can keep a million files in its cache of names and attributes (`MAX_FILES`), then gets `ENFILE` until it drops some. The container's own files have a separate limit of about a million. Jobs that walk larger trees can hit this.
+- The broker cannot close files in snapshots, deleted files that are still in use, or directories with a quota. If a VM has more than four times `MAX_FILES` of these in its cache, or 14 million files in all, it gets `ENFILE` until it drops some. The container's own files have a separate limit of about a million.
 - Extended attributes need `--xattr` in `virtio_fs_extra_args`; only `user.*` can be set.
 
 ## Check a host
@@ -185,9 +192,12 @@ It writes only in a new directory in the share, which it removes. If the host ha
 
 ```
 docker build -t kata-cephfs-dev dev
+docker build -t kata-cephfs-dev20 -f dev/Dockerfile.ceph20 dev
 dev/run dev/test    # broker tests against a throwaway Ceph cluster
+KATA_CEPHFS_IMAGE=kata-cephfs-dev20 dev/run dev/test # the same with the Ceph release of the packages
 dev/run dev/e2e     # the same cluster, from inside a QEMU guest
 dev/plugin-test RPM # the packaged plugin with Docker and systemd on the EL release it is for
+dev/htcondor-test RPM # Docker universe jobs in a small HTCondor pool, set up as above
 dev/kata-test RPM KATA-RPM # a container under Kata; needs x86_64 with KVM
 ```
 

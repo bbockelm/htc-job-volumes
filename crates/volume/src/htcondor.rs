@@ -73,8 +73,20 @@ pub fn fail(scratch: &Path, why: &str) -> io::Result<()> {
         }
     };
     let dir = open(libc::AT_FDCWD, scratch.as_os_str().as_bytes(), libc::O_RDONLY | libc::O_DIRECTORY)?;
-    let mut file = match open(dir.as_raw_fd(), FAILURE.as_bytes(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+    let create = || open(dir.as_raw_fd(), FAILURE.as_bytes(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL);
+    let mut file = match create() {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let there = open(dir.as_raw_fd(), FAILURE.as_bytes(), libc::O_PATH).and_then(|f| f.metadata());
+            if there.is_ok_and(|m| m.is_file()) {
+                return Ok(());
+            }
+            // The starter may not take anything else for a failure.
+            let name = CString::new(FAILURE)?;
+            for flags in [0, libc::AT_REMOVEDIR] {
+                unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) };
+            }
+            create()?
+        }
         other => other?,
     };
     // That it exists is what counts, so the rest may fail.
@@ -116,9 +128,14 @@ mod tests {
         fs::remove_file(&file).unwrap();
         let outside = dir.join("outside");
         symlink(&outside, &file).unwrap();
-        fail(&dir, "x").unwrap();
-        assert!(!outside.exists());
-        fs::remove_file(&file).unwrap();
+        for _ in 0..2 {
+            fail(&dir, "x").unwrap();
+            assert!(!outside.exists());
+            assert_eq!(fs::read_to_string(&file).unwrap(), "x\n");
+            fs::remove_file(&file).unwrap();
+            fs::create_dir(&file).unwrap();
+        }
+        fs::remove_dir(&file).unwrap();
         fs::remove_dir(&dir).unwrap();
         assert!(fail(&dir, "x").is_err());
     }
