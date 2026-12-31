@@ -2,7 +2,7 @@
 
 CephFS volumes for [Kata Containers](https://katacontainers.io), without a CephFS mount on the host and without giving the guest, or anything the guest talks to, a Ceph key.
 
-This is a prototype. Its tests use a real Ceph cluster and a real QEMU guest; it has not yet been run under Kata itself.
+This is a prototype. Its tests use a real Ceph cluster and a real QEMU guest, and CI also runs containers under Kata itself, but it has not been used in production.
 
 ## How it works
 

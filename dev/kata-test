@@ -23,9 +23,15 @@ check() { # NAME WANT GOT
 kata() { timeout 120 docker run --rm --runtime io.containerd.kata.v2 "$@" 2>&1 || true; }
 volume() { echo "type=volume,source=$1,target=/data,volume-nocopy,volume-driver=cephfs,volume-opt=share=T,volume-opt=user=alice"; }
 
+echo "host: $(nproc) CPUs, $(free -m | awk '/Mem/ {print $2}') MB"
 kernel=$(basename "$(readlink -f /opt/kata/share/kata-containers/vmlinux.container)" | sed 's/^vmlinux-//; s/-[0-9]*$//')
 check "container runs on Kata's kernel" "$kernel" "$(kata busybox uname -r)"
-check "VM has the CPUs asked for" 2 "$(kata --cpus 2 busybox nproc)"
+for n in 1 2 2 4 2; do
+	since=$(date '+%F %T')
+	got=$(kata --cpus $n busybox nproc)
+	check "VM has the CPUs asked for" $n "$got"
+	[ "$got" = $n ] || journalctl --no-pager -t kata --since "$since" | grep -iE "smp|vcpu|console|error|warn|fail|panic|timeout" | cut -c1-600 | tail -60
+done
 check "names resolve" yes "$(kata busybox sh -c 'nslookup github.com >/dev/null 2>&1 && echo yes')"
 check "job writes and reads CephFS" "hello 1001" \
 	"$(kata --user 1001:1001 --mount "$(volume v1)" busybox sh -c 'echo hello > /data/k && echo $(cat /data/k) $(stat -c %u /data/k)')"
