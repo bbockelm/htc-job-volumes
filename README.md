@@ -137,7 +137,7 @@ DOCKER_VOLUME_DIR_CEPH_PROJECTS_MOUNT_IF = $(DOCKER_VOLUME_DIR_CEPH_STAGING_MOUN
 - Build these options only from attributes that users cannot set. A comma in a value would start another option, such as a different `user`.
 - `time()` gives each attempt of a job its own volumes. When an attempt fails, its container stays behind and keeps the names of its volumes in use.
 - If other volumes already mount all of `/staging` or `/projects`, turn them off for these jobs.
-- Kata sizes the VM from `--cpus`, which is the same for every job here, and from the memory limit that HTCondor sets. Without `--cpus`, a job gets one CPU. On top of the memory limit, the VM gets `overhead_memory` from Kata's configuration for its own kernel and processes. Kata's default of 32 MB is too little: the guest itself uses about 60 MB plus 3% of the VM's memory. The `kata-containers-static` package sets 512 MB.
+- Kata sizes the VM from `--cpus`, which is the same for every job here, and from the memory limit that HTCondor sets. Without `--cpus`, a job gets one CPU. On top of the memory limit, the VM gets `overhead_memory` from Kata's configuration for its own kernel and processes. Kata's default of 32 MB is too little: the guest itself uses about 90 MB for a job with 256 MB, and 290 MB for one with 4 GB. The `kata-containers-static` package sets 512 MB, which should be enough for jobs of up to about 12 GB. For larger jobs, set more in `/etc/kata-containers/runtime-rs/config.d/40-size.toml`.
 
 ### Home directories and shared data
 
