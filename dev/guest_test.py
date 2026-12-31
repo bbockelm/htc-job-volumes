@@ -206,6 +206,28 @@ def share_root_shows_only_the_container():
 
 
 @test
+def projects_of_others_are_hidden():
+    P = "/projects"
+    for _ in range(2):
+        assert sorted(os.listdir(P)) == ["hers", "ours"], os.listdir(P)
+    for name in ("open", "theirs", "pass", "shut", "note", "closed-000", ".snap"):
+        fails([errno.ENOENT], os.stat, f"{P}/{name}")
+        fails([errno.ENOENT], os.stat, f"{P}/ours/../{name}")
+        fails([errno.ENOENT], os.listdir, f"{P}/{name}")
+        fails([errno.ENOENT, errno.EACCES], open, f"{P}/{name}", "w")
+        fails([errno.ENOENT, errno.EACCES], os.mkdir, f"{P}/{name}")
+    assert open(P + "/ours/file").read() == "ours"
+    os.symlink("../theirs/file", P + "/ours/out")
+    reads_nothing(P + "/ours/out")
+    os.unlink(P + "/ours/out")
+    with open(P + "/ours/made", "w") as f:
+        f.write("x")
+    assert os.stat(P + "/ours/made").st_gid == 2000
+    fails([errno.EACCES], os.rename, P + "/ours/made", P + "/made")
+    os.unlink(P + "/ours/made")
+
+
+@test
 def device_files_are_refused():
     for kind in (stat.S_IFBLK, stat.S_IFCHR):
         fails([errno.EPERM], os.mknod, HOME + "/dev", kind | 0o666, os.makedev(8, 0))

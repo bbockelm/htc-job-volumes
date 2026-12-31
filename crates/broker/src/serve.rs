@@ -24,7 +24,8 @@ struct Nodes {
 #[derive(Clone)]
 enum Handle {
     File(Arc<File>),
-    Dir(Arc<Dir>),
+    /// The flag says that it is the root directory.
+    Dir(Arc<Dir>, bool),
 }
 
 pub struct Limits {
@@ -51,6 +52,50 @@ pub struct Broker {
     /// Every group the job is in.
     groups: Vec<u32>,
     limits: Limits,
+    /// Without this, everything is visible.
+    show: Option<Show>,
+}
+
+/// Which entries of the root directory the job sees: those its user can read
+/// as their owner, as a member of their group, or as anyone else. As in Linux,
+/// only the first of these that fits the user counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Show {
+    user: bool,
+    group: bool,
+    world: bool,
+}
+
+impl std::str::FromStr for Show {
+    type Err = String;
+
+    fn from_str(text: &str) -> std::result::Result<Show, String> {
+        let mut show = Show::default();
+        for class in text.split('+') {
+            match class {
+                "user" => show.user = true,
+                "group" => show.group = true,
+                "world" => show.world = true,
+                _ => return Err(format!("{class:?} is not user, group, or world")),
+            }
+        }
+        Ok(show)
+    }
+}
+
+impl Show {
+    /// Directories must let the user in, too.
+    fn allows(self, attr: &Attr, uid: u32, groups: &[u32]) -> bool {
+        let (wanted, shift) = if attr.uid == uid {
+            (self.user, 6)
+        } else if groups.contains(&attr.gid) {
+            (self.group, 3)
+        } else {
+            (self.world, 0)
+        };
+        let need = if attr.mode & libc::S_IFMT == libc::S_IFDIR { 5 } else { 4 };
+        wanted && attr.mode >> shift & need == need
+    }
 }
 
 /// One lane's shared memory, LANE_BUF bytes.
@@ -128,7 +173,11 @@ impl Broker {
         uid: u32,
         groups: Vec<u32>,
         limits: Limits,
+        show: Option<Show>,
     ) -> Result<Self> {
+        if show.is_some() && root.in_snapshot() {
+            return err(libc::EINVAL);
+        }
         let broker = Broker {
             mount,
             root: Arc::new(root),
@@ -139,6 +188,7 @@ impl Broker {
             uid,
             groups,
             limits,
+            show,
         };
         broker.reset()?;
         Ok(broker)
@@ -174,12 +224,47 @@ impl Broker {
         }
     }
 
+    /// A directory whose entries can change. Where some are hidden none can:
+    /// the outcome would tell that they exist.
+    fn changing(&self, id: u64) -> Result<Arc<Inode>> {
+        if id == ROOT_NODE && self.show.is_some() {
+            return err(libc::EACCES);
+        }
+        self.parent(id)
+    }
+
+    /// Whether the job may know of this entry of the root directory. Snapshots
+    /// of that directory would show the others.
+    fn visible(&self, found: &Found) -> bool {
+        let allows = |show: Show| !found.inode.in_snapshot() && show.allows(&found.attr, self.uid, &self.groups);
+        self.show.is_none_or(allows)
+    }
+
+    /// List a directory; `top` says that it is the root.
+    fn list(&self, dir: &Dir, top: bool, mut off: u64, max: u32) -> Result<Vec<Dirent>> {
+        loop {
+            let mut list = dir.read(off, max)?;
+            let Some(last) = list.last().map(|e| e.off) else { return Ok(list) };
+            if top && self.show.is_some() {
+                list.retain(|e| {
+                    let find = |name| self.root.lookup(&component(name)?);
+                    e.name == b"." || e.name == b".." || find(e.name.clone()).is_ok_and(|f| self.visible(&f))
+                });
+            }
+            // Nothing at all would mean the end of the directory.
+            if !list.is_empty() {
+                return Ok(list);
+            }
+            off = last;
+        }
+    }
+
     /// A directory about to get a new entry, once there is room to remember it.
     fn growing(&self, id: u64) -> Result<Arc<Inode>> {
         if self.nodes.lock().unwrap().by_id.len() >= self.limits.nodes {
             return err(libc::ENFILE);
         }
-        self.parent(id)
+        self.changing(id)
     }
 
     /// Mode for a new file. As on a local filesystem, a user cannot make a
@@ -258,7 +343,7 @@ impl Broker {
 
     fn add(&self, handle: Handle) -> Result<u64> {
         let mut handles = self.handles.write().unwrap();
-        let dir = matches!(handle, Handle::Dir(_));
+        let dir = matches!(handle, Handle::Dir(..));
         if handles.by_id.len() >= self.limits.handles + MAX_LANES || dir && handles.dirs >= self.limits.dirs {
             drop(handles);
             return err(libc::ENFILE);
@@ -286,7 +371,7 @@ impl Broker {
     fn close(&self, id: u64) {
         let mut handles = self.handles.write().unwrap();
         let handle = handles.by_id.remove(&id);
-        if matches!(handle, Some(Handle::Dir(_))) {
+        if matches!(handle, Some(Handle::Dir(..))) {
             handles.dirs -= 1;
         }
         // Closing can take a while; do it unlocked.
@@ -301,9 +386,9 @@ impl Broker {
         }
     }
 
-    fn dir(&self, id: u64) -> Result<Arc<Dir>> {
+    fn dir(&self, id: u64) -> Result<(Arc<Dir>, bool)> {
         match self.handles.read().unwrap().by_id.get(&id) {
-            Some(Handle::Dir(d)) => Ok(d.clone()),
+            Some(Handle::Dir(d, top)) => Ok((d.clone(), *top)),
             _ => err(libc::EBADF),
         }
     }
@@ -349,7 +434,11 @@ impl Broker {
         match req {
             R::Reset => self.reset()?,
             R::Lookup { parent, name } => {
-                return self.entry(self.parent(parent)?.lookup(&component(name)?)?);
+                let found = self.parent(parent)?.lookup(&component(name)?)?;
+                if parent == ROOT_NODE && !self.visible(&found) {
+                    return err(libc::ENOENT);
+                }
+                return self.entry(found);
             }
             R::Forget { nodes } => self.forget(nodes),
             R::Getattr { node } => return Ok(Reply::Attr(self.node(node)?.getattr()?.0)),
@@ -394,14 +483,14 @@ impl Broker {
             R::Mkdir { parent, name, mode } => {
                 return self.entry(self.growing(parent)?.mkdir(&component(name)?, mode & 0o7777)?);
             }
-            R::Unlink { parent, name } => self.parent(parent)?.unlink(&component(name)?)?,
-            R::Rmdir { parent, name } => self.parent(parent)?.rmdir(&component(name)?)?,
+            R::Unlink { parent, name } => self.changing(parent)?.unlink(&component(name)?)?,
+            R::Rmdir { parent, name } => self.changing(parent)?.rmdir(&component(name)?)?,
             R::Rename { parent, name, newparent, newname } => {
-                let to = self.parent(newparent)?;
-                self.parent(parent)?.rename(&component(name)?, &to, &component(newname)?)?;
+                let to = self.changing(newparent)?;
+                self.changing(parent)?.rename(&component(name)?, &to, &component(newname)?)?;
             }
             R::Link { node, newparent, newname } => {
-                let (parent, name) = (self.parent(newparent)?, component(newname)?);
+                let (parent, name) = (self.changing(newparent)?, component(newname)?);
                 let node = self.node(node)?;
                 if node.is_dir() {
                     return err(libc::EPERM);
@@ -482,11 +571,12 @@ impl Broker {
             R::Release { fh } => self.close(fh),
             R::Opendir { node } => {
                 let dir = self.parent(node)?.opendir()?;
-                return Ok(Reply::Handle(self.add(Handle::Dir(Arc::new(dir)))?));
+                return Ok(Reply::Handle(self.add(Handle::Dir(Arc::new(dir), node == ROOT_NODE))?));
             }
             R::Readdir { fh, off, max } => {
                 offset(off)?;
-                return Ok(Reply::Dirents(self.dir(fh)?.read(off, max.min(MAX_READDIR))?));
+                let (dir, top) = self.dir(fh)?;
+                return Ok(Reply::Dirents(self.list(&dir, top, off, max.min(MAX_READDIR))?));
             }
             R::Statfs { node } => return Ok(Reply::Statfs(self.node(node)?.statfs()?)),
             R::Getxattr { node, name, size } => {
@@ -534,5 +624,42 @@ impl Broker {
             R::Syncfs => self.mount.sync()?,
         }
         Ok(Reply::Ok)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_first_class_that_fits_counts() {
+        let shows = |show: &str, uid, gid, mode| {
+            let attr = Attr { uid, gid, mode, ..Attr::default() };
+            show.parse::<Show>().unwrap().allows(&attr, 1, &[10, 11])
+        };
+        const D: u32 = libc::S_IFDIR;
+        for (show, uid, gid, mode, want) in [
+            ("user+group", 1, 0, D | 0o700, true),
+            ("user+group", 0, 11, D | 0o2770, true),
+            ("user+group", 0, 0, D | 0o755, false),
+            ("user+group", 0, 12, D | 0o775, false),
+            ("world", 0, 0, D | 0o755, true),
+            ("world", 0, 12, D | 0o771, false),
+            // The world can read these, but the user is not just anyone there.
+            ("world", 0, 10, D | 0o755, false),
+            ("user", 0, 10, D | 0o770, false),
+            ("group", 1, 10, D | 0o770, false),
+            ("user+group+world", 1, 10, D | 0o077, false),
+            ("user+group+world", 0, 10, D | 0o707, false),
+            // Directories need both permissions, files only one.
+            ("group", 0, 10, D | 0o740, false),
+            ("group", 0, 10, D | 0o710, false),
+            ("group", 0, 10, libc::S_IFREG | 0o640, true),
+        ] {
+            assert_eq!(shows(show, uid, gid, mode), want, "{show} {uid}:{gid} {mode:o}");
+        }
+        for bad in ["", "all", "user+", "user,group"] {
+            assert!(bad.parse::<Show>().is_err(), "{bad:?}");
+        }
     }
 }

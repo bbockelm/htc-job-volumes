@@ -43,7 +43,7 @@ def broker(name, *args):
     holder = f"{top}/{name}"
     os.mkdir(holder, 0o755)
     p = subprocess.Popen(
-        [BIN + "/cephfs-broker", "--placeholder", holder, "--root", "/shared", "--uid", "1001", "--gid", "1001", "--groups", "2000",
+        [BIN + "/cephfs-broker", "--placeholder", holder, *([] if "--root" in args else ["--root", "/shared"]), "--uid", "1001", "--gid", "1001", "--groups", "2000",
          "--id", "admin", "--keyring", "/etc/ceph/ceph.client.admin.keyring", "--fs", "cephfs",
          "--run-as-uid", "990", "--run-as-gid", "990", *args], stdout=subprocess.PIPE, text=True)
     procs.append(p)
@@ -85,6 +85,7 @@ mount --bind /mnt/{cid}-1111111111111111-scratch $r/scratch
 mount --bind /mnt/{cid}-2222222222222222-staging $r/staging
 mount --bind /mnt/{cid}-3333333333333333-readonly $r/readonly
 mount --bind /mnt/{cid}-4444444444444444-mine $r/mine
+mount --bind /mnt/{cid}-5555555555555555-projects $r/projects
 mount --bind /dev $r/dev; mount --bind /proc $r/proc; mount -t tmpfs tmp $r/tmp
 chroot $r /usr/bin/env PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin python3 /guest_test.py
 sync
@@ -106,7 +107,7 @@ try:
         os.symlink("usr/" + d, f"{rootfs}/{d}")
     if os.path.exists("/lib64"):
         os.symlink("usr/lib64", f"{rootfs}/lib64")
-    for d in ("dev", "proc", "tmp", "scratch", "staging", "readonly", "mine", "var"):
+    for d in ("dev", "proc", "tmp", "scratch", "staging", "readonly", "mine", "projects", "var"):
         os.mkdir(f"{rootfs}/{d}")
     shutil.copy(HERE + "/guest_test.py", rootfs)
     if XATTR:
@@ -125,6 +126,7 @@ try:
     rw, holder = broker("staging")
     ro, ro_holder = broker("readonly", "--read-only")
     mine, mine_holder = broker("mine", "--path", "alice")
+    projects, projects_holder = broker("projects", "--root", "/projects", "--show", "user+group")
     bind(rootfs, cid + "/rootfs")
     run("mount", "--bind", "/usr", f"{share}/{cid}/rootfs/usr")
     bind(scratch, cid + "-1111111111111111-scratch")
@@ -145,6 +147,7 @@ try:
     bind(holder, cid + "-2222222222222222-staging")
     bind(ro_holder, cid + "-3333333333333333-readonly")
     bind(mine_holder, cid + "-4444444444444444-mine")
+    bind(projects_holder, cid + "-5555555555555555-projects")
 
     kernel, image = initramfs()
     arm = platform.machine() == "aarch64"
@@ -180,7 +183,7 @@ try:
             print("HOST ok router has no network and cannot see the keyring")
     qemu.wait()
     assert " 0 failed" in result, "guest tests failed: " + (result or "no result")
-    for name, p in (("virtiofsd-ceph", fsd), ("broker", rw), ("broker of one directory", mine)):
+    for name, p in (("virtiofsd-ceph", fsd), ("broker", rw), ("broker of one directory", mine), ("broker of projects", projects)):
         assert p.wait(timeout=30) == 0, f"{name} exited with {p.returncode}"
     print("HOST ok daemons exited by themselves")
     for path in host_files:

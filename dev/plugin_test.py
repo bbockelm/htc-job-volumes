@@ -91,9 +91,18 @@ def test_path():
         create("c1", name, "share=SHARED", "user=alice", f"path={path}")
         run("docker", "start", "c1")
         args, _ = process(name)
+        assert not [a for a in args if a.startswith("--show")], args
         assert "--root=/shared" in args and f"--path={path}" in args, args
         run("docker", "rm", "-f", "c1")
         wait("broker gone", lambda: gone(name))
+
+
+def test_show():
+    create("c1", "s1", "share=PROJECTS", "user=alice", "show=user+group")
+    run("docker", "start", "c1")
+    assert "--show=user+group" in process("s1")[0]
+    run("docker", "rm", "-f", "c1")
+    wait("broker gone", lambda: gone("s1"))
 
 
 def test_several_at_once():
@@ -124,6 +133,7 @@ def test_mistakes_are_explained():
         (["share=SHARED", "user=nobody-here"], "there is no user nobody-here"),
         (["share=SHARED", "user=alice", "root=/"], "unknown option root"),
         (["share=SHARED", "user=alice", "path=../outside"], "option path must name a directory below the share"),
+        (["share=SHARED", "user=alice", "show=all"], "option show must be user, group, or world"),
         (["share=TYPO", "user=alice"], "TYPO_READAHEAD_MB must be a positive whole number"),
     ]:
         out = create("bad", "bad", *opts, ok=False)
@@ -216,7 +226,7 @@ for name, uid in (("alice", "1001"), ("bob", "1002")):
     run("useradd", "-M", "-u", uid, "-G", "project", name)
 with open(CONF, "a") as f:
     for share, path, client in (("SHARED", "/shared", "admin"), ("MISSING", "/nowhere", "admin"), ("NOKEY", "/shared", "other"),
-                                ("FAST", "/shared", "admin"), ("TYPO", "/shared", "admin")):
+                                ("FAST", "/shared", "admin"), ("PROJECTS", "/projects", "admin"), ("TYPO", "/shared", "admin")):
         f.write(f"{share}_PATH = {path}\n{share}_CEPH_CLIENT = {client}\n{share}_CEPH_FS = cephfs\n"
                 f"{share}_CEPH_KEYRING = /etc/ceph/ceph.client.admin.keyring\n")
     f.write("FAST_READAHEAD_MB = 64\nTYPO_READAHEAD_MB = 64M\n")

@@ -43,8 +43,10 @@ def remove(path):
     fs.rmdir(path)
 
 
-for old in (b"/shared", b"/outside"):
+for old in (b"/projects", b"/shared", b"/outside"):
     try:
+        if old == b"/projects":
+            fs.rmdir(old + b"/.snap/all")
         remove(old)
     except cephfs.ObjectNotFound:
         pass
@@ -68,6 +70,17 @@ directory(b"/shared/bob/inside", 0o755, 1002, 1002)
 file(b"/shared/bob/inside/file", b"behind bob's door", 0o644, 1002, 1002)
 fs.symlink(b"alice", b"/shared/link")
 directory(b"/shared/odd ${HOME} %i", 0o755)
+# For alice: her own, her group's, everybody's, and what is closed to her.
+directory(b"/projects", 0o777)
+for name, mode, uid, gid in ((b"hers", 0o700, 1001, 1001), (b"ours", 0o2770, 0, 2000), (b"open", 0o755, 0, 0),
+                             (b"theirs", 0o2770, 0, 3000), (b"pass", 0o2771, 0, 3000), (b"shut", 0o2700, 1002, 2000)):
+    directory(b"/projects/" + name, mode, uid, gid)
+    file(b"/projects/" + name + b"/file", name, 0o644, uid, gid)
+file(b"/projects/note", b"note", 0o666, 1002, 1002)
+fs.symlink(b"open", b"/projects/link")
+for i in range(300):
+    directory(b"/projects/closed-%03d" % i, 0o700, 1002, 1002)
+fs.mkdir(b"/projects/.snap/all", 0o755)
 directory(b"/shared/drop", 0o2777, 0, 2000)
 directory(b"/outside", 0o777)
 file(b"/outside/file", b"outside", 0o666, 1001, 1001)

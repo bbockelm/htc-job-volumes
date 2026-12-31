@@ -59,6 +59,13 @@ fn check_path(path: &str) -> Fallible<()> {
     Ok(())
 }
 
+fn check_show(show: &str) -> Fallible<()> {
+    if show.split('+').any(|class| !["user", "group", "world"].contains(&class)) {
+        return Err(format!("option show must be user, group, or world, or several joined by \"+\", not {show:?}"));
+    }
+    Ok(())
+}
+
 fn unit(name: &str) -> String {
     format!("cephfs-volume-{name}.service")
 }
@@ -127,7 +134,7 @@ impl Volumes {
     pub fn create(&self, name: &str, opts: &HashMap<String, String>) -> Fallible<()> {
         let dir = self.dir(name)?;
         for key in opts.keys() {
-            if !["share", "user", "path", "read_only"].contains(&key.as_str()) {
+            if !["share", "user", "path", "show", "read_only"].contains(&key.as_str()) {
                 return Err(format!("unknown option {key}"));
             }
         }
@@ -141,6 +148,9 @@ impl Volumes {
         }
         if let Some(path) = opts.get("path") {
             check_path(path)?;
+        }
+        if let Some(show) = opts.get("show") {
+            check_show(show)?;
         }
         // Report mistakes now rather than when the container starts.
         config::share(&self.opt.config, &opts["share"])?;
@@ -242,6 +252,9 @@ impl Volumes {
         if let Some(path) = opts.get("path") {
             arg("path", path);
         }
+        if let Some(show) = opts.get("show") {
+            arg("show", show);
+        }
         arg("uid", &user.uid.to_string());
         arg("gid", &user.gid.to_string());
         if !user.groups.is_empty() {
@@ -297,7 +310,7 @@ impl Volumes {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_name, check_path};
+    use super::{check_name, check_path, check_show};
 
     #[test]
     fn names_are_safe_in_paths_and_units() {
@@ -306,6 +319,16 @@ mod tests {
         }
         for bad in ["", ".", "..", "-x", "a/b", "a b", "a@b", "a%i", &"a".repeat(129)] {
             assert!(check_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn show_names_classes() {
+        for good in ["user", "user+group", "group+world+user"] {
+            assert!(check_show(good).is_ok(), "{good}");
+        }
+        for bad in ["", "all", "user+", "user,group", "User"] {
+            assert!(check_show(bad).is_err(), "{bad:?}");
         }
     }
 

@@ -47,6 +47,10 @@ struct Opt {
     /// to pass through the directories above it
     #[arg(long)]
     path: Option<String>,
+    /// Hide what the job's user cannot read as one of these from the top of the
+    /// served directory: user, group, world, joined by "+"
+    #[arg(long)]
+    show: Option<serve::Show>,
     /// Refuse all changes
     #[arg(long)]
     read_only: bool,
@@ -344,7 +348,7 @@ fn run(opt: Opt) -> Fallible<()> {
         root = serve::descend(root, path)?;
     }
     let broker = Arc::new(
-        serve::Broker::new(mount, root, opt.read_only, opt.uid, groups, limits)
+        serve::Broker::new(mount, root, opt.read_only, opt.uid, groups, limits, opt.show)
             .map_err(ceph("cannot open the root directory"))?,
     );
     mounted();

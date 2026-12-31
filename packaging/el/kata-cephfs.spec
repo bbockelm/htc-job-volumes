@@ -72,6 +72,7 @@ install -D -m 0644 packaging/el/sysusers.conf %{buildroot}%{_sysusersdir}/%{name
 %changelog
 * Thu Dec 31 2026 kata-cephfs maintainers - 0.2.3-1
 - Add the path option, which mounts one directory of a share
+- Add the show option, which hides directories the user cannot read
 
 * Wed Dec 30 2026 kata-cephfs maintainers - 0.2.2-1
 - Report writes that failed late from fsync and close

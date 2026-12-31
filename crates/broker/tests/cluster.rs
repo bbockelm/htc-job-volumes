@@ -256,6 +256,75 @@ fn serves_a_directory_below_the_root() {
     c.walk("deep/file");
 }
 
+#[test]
+#[ignore = "needs a cluster"]
+fn show_hides_the_rest() {
+    let names = |c: &Client, max| {
+        let Reply::Handle(fh) = c.call(&Request::Opendir { node: ROOT_NODE }).unwrap() else { panic!() };
+        let (mut names, mut off) = (Vec::new(), 0);
+        loop {
+            let Reply::Dirents(part) = c.call(&Request::Readdir { fh, off, max }).unwrap() else { panic!() };
+            let Some(last) = part.last() else { break };
+            off = last.off;
+            names.extend(part.into_iter().map(|e| String::from_utf8(e.name).unwrap()));
+        }
+        names.retain(|n| n != "." && n != "..");
+        names.sort();
+        names
+    };
+    let start = |show: &'static str| {
+        Broker::start(ALICE, &["--root", "/projects", "--groups", PROJECT, "--show", show])
+    };
+    for (show, want) in [
+        ("user", &["hers"][..]),
+        ("group", &["ours"]),
+        ("user+group", &["hers", "ours"]),
+        ("user+group+world", &["hers", "link", "note", "open", "ours"]),
+    ] {
+        let b = start(show);
+        let c = b.connect();
+        // Small pages: some have nothing to show, which must not end the listing.
+        assert_eq!(names(&c, 1024), want, "{show}");
+        assert_eq!(names(&c, 65536), want, "{show}");
+        for name in ["hers", "ours", "open", "theirs", "pass", "shut", "note", "link", "closed-000", ".snap", "no-such"] {
+            let found = c.look(ROOT_NODE, name);
+            if want.contains(&name) {
+                found.unwrap();
+            } else {
+                assert_eq!(errno(found), libc::ENOENT, "{show}: {name}");
+            }
+        }
+    }
+
+    // Alice may write in /projects, but nothing there can be changed or probed.
+    let b = start("user+group");
+    let c = b.connect();
+    let (hers, _) = c.look(ROOT_NODE, "hers").unwrap();
+    c.walk("ours/file");
+    let made = c.put(hers, "made", b"x");
+    c.call(&Request::Mkdir { parent: hers, name: b"dir".to_vec(), mode: 0o755 }).unwrap();
+    for name in ["note", "theirs", "hers", "no-such"] {
+        let (parent, name) = (ROOT_NODE, name.as_bytes().to_vec());
+        let other = b"other".to_vec();
+        for req in [
+            Request::Create { parent, name: name.clone(), mode: 0o644, flags: libc::O_RDWR as u32 },
+            Request::Mkdir { parent, name: name.clone(), mode: 0o755 },
+            Request::Mknod { parent, name: name.clone(), mode: libc::S_IFREG | 0o644 },
+            Request::Symlink { parent, name: name.clone(), target: b"x".to_vec() },
+            Request::Unlink { parent, name: name.clone() },
+            Request::Rmdir { parent, name: name.clone() },
+            Request::Rename { parent, name: name.clone(), newparent: hers, newname: other.clone() },
+            Request::Rename { parent: hers, name: b"made".to_vec(), newparent: parent, newname: name.clone() },
+            Request::Link { node: made, newparent: parent, newname: name.clone() },
+        ] {
+            assert_eq!(errno(c.call(&req)), libc::EACCES, "{req:?}");
+        }
+    }
+    // Below the top everything is as usual, snapshots too.
+    c.look(hers, ".snap").unwrap();
+    assert!(c.look(c.walk("ours"), "..").is_err());
+}
+
 /// The key could open any path. Whether the job's user could is what counts.
 #[test]
 #[ignore = "needs a cluster"]

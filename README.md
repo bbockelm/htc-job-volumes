@@ -57,9 +57,12 @@ docker run --runtime io.containerd.kata.v2 --mount \
 | `share` | Name of a share in the configuration file. Required. |
 | `user` | Host user whose ID and groups every operation runs as. Required; must not be root. |
 | `path` | Directory of the share to mount, such as `a/alice`, instead of the whole share. |
+| `show` | Hide everything at the top of the volume except what the user can read in one of these ways: `user` (as its owner), `group` (as a member of its group), `world` (as anyone else). Join several with `+`. |
 | `read_only` | `true` to refuse all changes. |
 
 The user must be allowed to pass through each directory above `path`, and no part of `path` may be a symbolic link. If the directory is missing or out of reach, the container does not start.
+
+With `show`, only one class counts for each entry, as in Linux: a directory in one of the user's groups is judged by its group permissions alone. Directories need both read and search permission. Hidden entries are missing from listings and cannot be opened by name. The top of the volume cannot be changed, and has no `.snap`. Below it, the usual permissions apply. An entry that the user can reach only through an ACL stays hidden.
 
 Always include `volume-nocopy`, and use a new volume name for each container: a volume serves one container and disappears when that container stops or fails to start. Under an ordinary runtime the volume appears empty except for the broker's socket.
 
@@ -82,9 +85,20 @@ DOCKER_VOLUME_DIR_CEPH_STAGING_MOUNT_IF = (TARGET.UidDomain == "$(UID_DOMAIN)") 
 DOCKER_EXTRA_ARGUMENTS = $(DOCKER_EXTRA_ARGUMENTS) --runtime=io.containerd.kata.v2 --cpus=4
 ```
 
+For a directory of projects, where each job should see only the ones that belong to its user or the user's groups, add a second volume:
+
+```
+DOCKER_VOLUMES = $(DOCKER_VOLUMES) CEPH_PROJECTS
+DOCKER_MOUNT_VOLUMES = $(DOCKER_MOUNT_VOLUMES) CEPH_PROJECTS
+DOCKER_VOLUME_DIR_CEPH_PROJECTS = strcat("projects_", splitSlotName(MY.Name)[0], "_", TARGET.ClusterId, "_", TARGET.ProcId, ":/projects")
+DOCKER_VOLUME_DIR_CEPH_PROJECTS_TYPE = volume
+DOCKER_VOLUME_DIR_CEPH_PROJECTS_MOUNT_OPTS = strcat("volume-nocopy,volume-driver=cephfs,volume-opt=share=PROJECTS,volume-opt=show=user+group,volume-opt=user=", $(CEPH_USER))
+DOCKER_VOLUME_DIR_CEPH_PROJECTS_MOUNT_IF = $(DOCKER_VOLUME_DIR_CEPH_STAGING_MOUNT_IF)
+```
+
 - `CEPH_USER` and `MOUNT_IF` follow the starter's own rules for running a job as its owner: the job comes from a machine in this `UID_DOMAIN` and did not turn off `RunAsOwner`. Without `MOUNT_IF`, a job from another domain would get the files of the local user with the same name. If you set `STARTER_ALLOW_RUNAS_OWNER`, add its condition.
 - Build these options only from attributes that users cannot set. A comma in a value would start another option, such as a different `user`.
-- If another volume already mounts all of `/staging`, turn it off for these jobs.
+- If other volumes already mount all of `/staging` or `/projects`, turn them off for these jobs.
 - Kata sizes the VM from `--cpus`, which is the same for every job here. Without it, a job gets one CPU.
 
 ## Use without Docker's plugin
