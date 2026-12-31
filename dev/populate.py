@@ -63,6 +63,11 @@ acl(b"/shared/bob-open/acl-alice", 6, 0, 4, {1001: 4})
 for name in (b"tool", b"tool2"):
     file(b"/shared/project/" + name, b"#!/bin/sh", 0o6775, 1002, 2000)
 file(b"/shared/bob-open/tool", b"#!/bin/sh", 0o6755, 1002, 1002)
+# Reachable only through a directory that others may not enter.
+directory(b"/shared/bob/inside", 0o755, 1002, 1002)
+file(b"/shared/bob/inside/file", b"behind bob's door", 0o644, 1002, 1002)
+fs.symlink(b"alice", b"/shared/link")
+directory(b"/shared/odd ${HOME} %i", 0o755)
 directory(b"/shared/drop", 0o2777, 0, 2000)
 directory(b"/outside", 0o777)
 file(b"/outside/file", b"outside", 0o666, 1001, 1001)

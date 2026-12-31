@@ -93,6 +93,40 @@ fn placeholders_stay_hidden() {
     assert_eq!(look(&m, deep, c"vol"), Err(libc::EIO));
 }
 
+/// The guest kernel resolves links and "..". A hostile one can only ask the
+/// router to, which must not do it on the host.
+#[test]
+fn links_lead_nowhere_on_the_host() {
+    let (share, m) = setup("links");
+    let outside = share.0.with_extension("outside");
+    std::fs::create_dir_all(outside.join("dir")).unwrap();
+    std::fs::write(outside.join("file"), "host").unwrap();
+    let _outside = Share(outside.clone());
+    let up = Path::new("..").join(outside.file_name().unwrap());
+    for (i, target) in [outside.join("file"), up.join("file"), outside.join("dir"), up.join("dir")].iter().enumerate() {
+        let name = std::ffi::CString::new(format!("link{i}")).unwrap();
+        std::os::unix::fs::symlink(target, share.0.join(format!("link{i}"))).unwrap();
+        let link = look(&m, ROOT_ID, &name).unwrap();
+        assert_eq!(m.readlink(ctx(), link).unwrap(), target.as_os_str().as_bytes());
+        for flags in [libc::O_RDONLY, libc::O_WRONLY | libc::O_TRUNC, libc::O_DIRECTORY] {
+            assert!(m.open(ctx(), link, false, flags as u32).is_err(), "{target:?}");
+        }
+        assert!(m.opendir(ctx(), link, 0).is_err(), "{target:?}");
+        assert_eq!(look(&m, link, c"file"), Err(libc::ENOTDIR));
+        let new = m.mkdir(ctx(), link, file(c"new"), 0o755, 0, Extensions::default());
+        assert!(new.is_err(), "{target:?}");
+    }
+    // Above the root is the root.
+    assert_eq!(look(&m, ROOT_ID, c"..").unwrap(), look(&m, ROOT_ID, c".").unwrap());
+    for name in [c"../x", c"a/b", c"/etc"] {
+        assert!(LookupName::try_new(ROOT_ID, name.to_bytes_with_nul()).is_err(), "{name:?}");
+        assert!(FileName::try_from(name.to_bytes_with_nul()).is_err(), "{name:?}");
+    }
+    assert!(FileName::try_from(c"..".to_bytes_with_nul()).is_err());
+    assert_eq!(std::fs::read(outside.join("file")).unwrap(), b"host");
+    assert!(!outside.join("dir/new").exists());
+}
+
 /// Ids are easy to predict, so another thread may use one before it is given out.
 #[test]
 fn guessed_ids_lead_nowhere() {

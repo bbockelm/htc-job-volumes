@@ -43,6 +43,10 @@ struct Opt {
     /// CephFS directory to serve
     #[arg(long)]
     root: String,
+    /// Serve only this directory below the root; the job's user must be allowed
+    /// to pass through the directories above it
+    #[arg(long)]
+    path: Option<String>,
     /// Refuse all changes
     #[arg(long)]
     read_only: bool,
@@ -335,8 +339,13 @@ fn run(opt: Opt) -> Fallible<()> {
     let limits = serve::Limits { nodes: opt.max_nodes, handles: opt.max_handles, dirs: opt.max_dirs };
     let mut groups = opt.groups.clone();
     groups.push(opt.gid);
+    let mut root = mount.root().map_err(ceph("cannot open the root directory"))?;
+    if let Some(path) = &opt.path {
+        root = serve::descend(root, path)?;
+    }
     let broker = Arc::new(
-        serve::Broker::new(mount, opt.read_only, opt.uid, groups, limits).map_err(ceph("cannot open the root directory"))?,
+        serve::Broker::new(mount, root, opt.read_only, opt.uid, groups, limits)
+            .map_err(ceph("cannot open the root directory"))?,
     );
     mounted();
 

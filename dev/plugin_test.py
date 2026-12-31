@@ -86,6 +86,16 @@ def test_readahead():
     wait("broker gone", lambda: gone("v5"))
 
 
+def test_path():
+    for name, path in (("p1", "alice"), ("p2", "odd ${HOME} %i")):
+        create("c1", name, "share=SHARED", "user=alice", f"path={path}")
+        run("docker", "start", "c1")
+        args, _ = process(name)
+        assert "--root=/shared" in args and f"--path={path}" in args, args
+        run("docker", "rm", "-f", "c1")
+        wait("broker gone", lambda: gone(name))
+
+
 def test_several_at_once():
     names = [f"m{i}" for i in range(4)]
     for n in names:
@@ -113,13 +123,17 @@ def test_mistakes_are_explained():
         (["share=NONE", "user=alice"], "NONE_PATH is not set"),
         (["share=SHARED", "user=nobody-here"], "there is no user nobody-here"),
         (["share=SHARED", "user=alice", "root=/"], "unknown option root"),
+        (["share=SHARED", "user=alice", "path=../outside"], "option path must name a directory below the share"),
         (["share=TYPO", "user=alice"], "TYPO_READAHEAD_MB must be a positive whole number"),
     ]:
         out = create("bad", "bad", *opts, ok=False)
         assert want in out, out
-    for user, share, want in [("root", "SHARED", "refusing to serve files as root"),
-                              ("alice", "MISSING", "No such file"), ("alice", "NOKEY", "no key for client.other")]:
-        create("bad", "bad", f"share={share}", f"user={user}")
+    for user, share, path, want in [("root", "SHARED", "alice", "refusing to serve files as root"),
+                                    ("alice", "MISSING", "alice", "No such file"),
+                                    ("alice", "NOKEY", "alice", "no key for client.other"),
+                                    ("alice", "SHARED", "bob/inside", "Permission denied"),
+                                    ("alice", "SHARED", "link", "symbolic links are not followed")]:
+        create("bad", "bad", f"share={share}", f"user={user}", f"path={path}")
         start = time.time()
         out = run("docker", "start", "bad", ok=False)
         assert want in out, out

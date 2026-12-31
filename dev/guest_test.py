@@ -7,6 +7,7 @@ import errno
 import fcntl
 import mmap
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -149,6 +150,84 @@ def dotdot_stays_inside():
     assert sorted(os.listdir(S + "/../staging")) == sorted(os.listdir(S))
     assert os.path.exists(S + "/../etc/passwd")
     assert not os.path.exists(S + "/outside")
+
+
+# Files on the host with these paths, and one in CephFS above each volume.
+HOST_FILES = open("/host-files").read().split()
+UP = "../" * 40
+
+
+def reads_nothing(path):
+    fails([errno.ENOENT], open, path)
+    fails([errno.ENOENT], os.stat, path)
+
+
+@test
+def links_stay_in_the_guest():
+    with open("/etc/guest-marker", "w") as f:
+        f.write("guest")
+    for d in (HOME, "/scratch"):
+        def link(target):
+            path = d + "/escape"
+            if os.path.lexists(path):
+                os.unlink(path)
+            os.symlink(target, path)
+            assert os.readlink(path) == target
+            return path
+        for host in HOST_FILES:
+            reads_nothing(link(host))
+            reads_nothing(link(UP + host))
+            reads_nothing(link(os.path.dirname(host)) + "/" + os.path.basename(host))
+            # O_CREAT through a link makes the guest's file, not the host's.
+            parent = os.path.dirname(host)
+            if os.path.isdir(parent):
+                with open(link(host), "w") as f:
+                    f.write("made in the guest")
+                os.unlink(host)
+        for target in ("/etc/guest-marker", UP + "etc/guest-marker"):
+            assert open(link(target)).read() == "guest"
+        os.unlink(d + "/escape")
+
+
+@test
+def share_root_shows_only_the_container():
+    """Guest root can leave the container for the VM, and look at all it was given."""
+    top = "/proc/1/root/mnt"
+    for name in os.listdir(top):
+        assert name.startswith("c" * 64), name
+    os.symlink("/", top + "/escape")
+    assert os.readlink(top + "/escape") == "/"
+    os.symlink(UP, top + "/escape2")
+    for host in HOST_FILES:
+        for via in ("", "/..", "/../..", "/escape", "/escape2"):
+            reads_nothing(top + via + host)
+    os.unlink(top + "/escape")
+    os.unlink(top + "/escape2")
+
+
+@test
+def device_files_are_refused():
+    for kind in (stat.S_IFBLK, stat.S_IFCHR):
+        fails([errno.EPERM], os.mknod, HOME + "/dev", kind | 0o666, os.makedev(8, 0))
+
+
+@test
+def volume_of_one_directory():
+    assert open("/mine/by-root").read() == "x"
+    for name in ("bob", "bob-open", "alice", "project"):
+        for via in ("", "/..", "/../.."):
+            assert not os.path.exists(f"/mine{via}/{name}")
+    for target in ("../bob-open/public", "/shared/bob-open/public", UP + "shared/bob-open/public"):
+        os.symlink(target, "/mine/out")
+        reads_nothing("/mine/out")
+        os.unlink("/mine/out")
+    # From the larger volume the same relative link leads somewhere.
+    os.symlink("../bob-open/public", "/mine/out")
+    assert open(HOME + "/out").read() == "bob's public"
+    os.unlink("/mine/out")
+    os.mkdir("/mine/made")
+    assert os.stat("/mine/made").st_uid == JOB
+    fails([errno.EXDEV], os.rename, "/mine/made", HOME + "/made2")
 
 
 @test

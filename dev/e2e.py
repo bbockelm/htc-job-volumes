@@ -84,6 +84,7 @@ r=/mnt/{cid}/rootfs
 mount --bind /mnt/{cid}-1111111111111111-scratch $r/scratch
 mount --bind /mnt/{cid}-2222222222222222-staging $r/staging
 mount --bind /mnt/{cid}-3333333333333333-readonly $r/readonly
+mount --bind /mnt/{cid}-4444444444444444-mine $r/mine
 mount --bind /dev $r/dev; mount --bind /proc $r/proc; mount -t tmpfs tmp $r/tmp
 chroot $r /usr/bin/env PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin python3 /guest_test.py
 sync
@@ -105,17 +106,25 @@ try:
         os.symlink("usr/" + d, f"{rootfs}/{d}")
     if os.path.exists("/lib64"):
         os.symlink("usr/lib64", f"{rootfs}/lib64")
-    for d in ("dev", "proc", "tmp", "scratch", "staging", "readonly", "var"):
+    for d in ("dev", "proc", "tmp", "scratch", "staging", "readonly", "mine", "var"):
         os.mkdir(f"{rootfs}/{d}")
     shutil.copy(HERE + "/guest_test.py", rootfs)
     if XATTR:
         open(rootfs + "/xattr", "w").close()
+    # What the guest must not find.
+    host_files = [f"{d}/e2e-host-file" for d in ("", "/tmp", "/root", "/var", top)]
+    for path in host_files:
+        with open(path, "w") as f:
+            f.write("host")
+    with open(rootfs + "/host-files", "w") as f:
+        f.write(" ".join(host_files))
     scratch = top + "/scratch"
     os.mkdir(scratch)
     os.chown(scratch, 1001, 1001)
 
     rw, holder = broker("staging")
     ro, ro_holder = broker("readonly", "--read-only")
+    mine, mine_holder = broker("mine", "--path", "alice")
     bind(rootfs, cid + "/rootfs")
     run("mount", "--bind", "/usr", f"{share}/{cid}/rootfs/usr")
     bind(scratch, cid + "-1111111111111111-scratch")
@@ -135,6 +144,7 @@ try:
     # Volumes arrive after the daemon has entered its sandbox, as in Kata.
     bind(holder, cid + "-2222222222222222-staging")
     bind(ro_holder, cid + "-3333333333333333-readonly")
+    bind(mine_holder, cid + "-4444444444444444-mine")
 
     kernel, image = initramfs()
     arm = platform.machine() == "aarch64"
@@ -170,9 +180,12 @@ try:
             print("HOST ok router has no network and cannot see the keyring")
     qemu.wait()
     assert " 0 failed" in result, "guest tests failed: " + (result or "no result")
-    for name, p in (("virtiofsd-ceph", fsd), ("broker", rw)):
+    for name, p in (("virtiofsd-ceph", fsd), ("broker", rw), ("broker of one directory", mine)):
         assert p.wait(timeout=30) == 0, f"{name} exited with {p.returncode}"
     print("HOST ok daemons exited by themselves")
+    for path in host_files:
+        assert open(path).read() == "host", path
+    print("HOST ok files outside the share are untouched")
 
     import cephfs
     fs = cephfs.LibCephFS(conffile="/etc/ceph/ceph.conf", auth_id="admin", conf={"keyring": "/etc/ceph/ceph.client.admin.keyring"})

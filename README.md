@@ -56,7 +56,10 @@ docker run --runtime io.containerd.kata.v2 --mount \
 |---|---|
 | `share` | Name of a share in the configuration file. Required. |
 | `user` | Host user whose ID and groups every operation runs as. Required; must not be root. |
+| `path` | Directory of the share to mount, such as `a/alice`, instead of the whole share. |
 | `read_only` | `true` to refuse all changes. |
+
+The user must be allowed to pass through each directory above `path`, and no part of `path` may be a symbolic link. If the directory is missing or out of reach, the container does not start.
 
 Always include `volume-nocopy`, and use a new volume name for each container: a volume serves one container and disappears when that container stops or fails to start. Under an ordinary runtime the volume appears empty except for the broker's socket.
 
@@ -64,18 +67,25 @@ Each broker is a systemd unit, `cephfs-volume-NAME.service`, with its messages i
 
 ## Use with HTCondor
 
-For Docker universe jobs, let HTCondor name a volume for each job:
+This mounts each user's own directory, here `/staging/a/alice`, in their Docker universe jobs:
 
 ```
+CEPH_USER = (TARGET.OsUser ?: splitUserName(TARGET.User)[0])
+CEPH_HOME = strcat(substr($(CEPH_USER), 0, 1), "/", $(CEPH_USER))
+
 DOCKER_VOLUMES = $(DOCKER_VOLUMES) CEPH_STAGING
 DOCKER_MOUNT_VOLUMES = $(DOCKER_MOUNT_VOLUMES) CEPH_STAGING
-DOCKER_VOLUME_DIR_CEPH_STAGING = strcat("staging_", splitSlotName(MY.Name)[0], "_", TARGET.ClusterId, "_", TARGET.ProcId, ":/staging")
+DOCKER_VOLUME_DIR_CEPH_STAGING = strcat("staging_", splitSlotName(MY.Name)[0], "_", TARGET.ClusterId, "_", TARGET.ProcId, ":/staging/", $(CEPH_HOME))
 DOCKER_VOLUME_DIR_CEPH_STAGING_TYPE = volume
-DOCKER_VOLUME_DIR_CEPH_STAGING_MOUNT_OPTS = strcat("volume-nocopy,volume-driver=cephfs,volume-opt=share=STAGING,volume-opt=user=", TARGET.Owner)
+DOCKER_VOLUME_DIR_CEPH_STAGING_MOUNT_OPTS = strcat("volume-nocopy,volume-driver=cephfs,volume-opt=share=STAGING,volume-opt=user=", $(CEPH_USER), ",volume-opt=path=", $(CEPH_HOME))
+DOCKER_VOLUME_DIR_CEPH_STAGING_MOUNT_IF = (TARGET.UidDomain == "$(UID_DOMAIN)") && (TARGET.RunAsOwner =!= False) && (substr(strcat(".", MY.ClientMachine), -size(".$(UID_DOMAIN)")) == ".$(UID_DOMAIN)")
 DOCKER_EXTRA_ARGUMENTS = $(DOCKER_EXTRA_ARGUMENTS) --runtime=io.containerd.kata.v2 --cpus=4
 ```
 
-Kata sizes the VM from `--cpus`; without it, a job gets one CPU.
+- `CEPH_USER` and `MOUNT_IF` follow the starter's own rules for running a job as its owner: the job comes from a machine in this `UID_DOMAIN` and did not turn off `RunAsOwner`. Without `MOUNT_IF`, a job from another domain would get the files of the local user with the same name. If you set `STARTER_ALLOW_RUNAS_OWNER`, add its condition.
+- Build these options only from attributes that users cannot set. A comma in a value would start another option, such as a different `user`.
+- If another volume already mounts all of `/staging`, turn it off for these jobs.
+- Kata sizes the VM from `--cpus`, which is the same for every job here. Without it, a job gets one CPU.
 
 ## Use without Docker's plugin
 
@@ -97,10 +107,12 @@ Root in the guest can do no more in CephFS than the job's user can, because the 
 
 A guest that takes over `virtiofsd-ceph` gets no key and no network, and in CephFS still only what the job's user can do. Like Kata's own virtiofsd, though, that process runs as root on the host. Its sandbox holds it to the VM's shared directory, which includes the other directories mounted into the container.
 
-A guest that goes on to take over `cephfs-broker` gets the key. Ceph's path restrictions cover metadata only: with the usual `allow rw tag cephfs data=<fs>` capability, that key can read and write all file data in the filesystem. Use a separate key for these volumes, limited to the needed pools or namespaces.
+A guest that goes on to take over `cephfs-broker` gets the key. Ceph's path restrictions cover metadata only: with the usual `allow rw tag cephfs data=<fs>` capability, that key can read and write all file data in the filesystem. `path` does not limit the key either. Use a separate key for these volumes, limited to the needed pools or namespaces.
 
 ## Behaviour to know about
 
+- `df` shows the space of the whole share, even when `path` selects one directory.
+- Symbolic links are resolved in the container. One that points outside the volume leads to the container's own files, or nowhere.
 - Changes made by other clients can take about a second to appear (`--cache-timeout-ms`).
 - File locks work between processes in the VM, not between VMs.
 - If a broker dies, its volume returns `ENOTCONN` until the VM restarts.

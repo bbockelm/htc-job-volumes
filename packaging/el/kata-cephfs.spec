@@ -2,7 +2,7 @@
 %global kataconf %{_sysconfdir}/kata-containers/runtime-rs/config.d
 
 Name:           kata-cephfs
-Version:        0.2.2
+Version:        0.2.3
 Release:        1%{?dist}
 Summary:        CephFS volumes for Kata Containers through per-job libcephfs brokers
 License:        Apache-2.0 AND BSD-3-Clause
@@ -70,6 +70,9 @@ install -D -m 0644 packaging/el/sysusers.conf %{buildroot}%{_sysusersdir}/%{name
 %{_sysusersdir}/%{name}.conf
 
 %changelog
+* Thu Dec 31 2026 kata-cephfs maintainers - 0.2.3-1
+- Add the path option, which mounts one directory of a share
+
 * Wed Dec 30 2026 kata-cephfs maintainers - 0.2.2-1
 - Report writes that failed late from fsync and close
 - Append at the end of the file even when another machine has moved it

@@ -228,6 +228,77 @@ fn cannot_leave_the_root() {
 
 #[test]
 #[ignore = "needs a cluster"]
+fn serves_a_directory_below_the_root() {
+    let whole = Broker::start(BOB, &[]);
+    let w = whole.connect();
+    let top = w.dir(w.walk("bob-open"), "sub");
+    w.put(w.dir(top, "deep"), "file", b"deep down");
+    let link = |name: &str, target: &str| {
+        w.call(&Request::Symlink { parent: top, name: name.into(), target: target.into() }).unwrap();
+    };
+    link("up", "../private");
+
+    let b = Broker::start(BOB, &["--path", "bob-open/sub"]);
+    let c = b.connect();
+    let fh = c.open(c.walk("deep/file"), libc::O_RDONLY).unwrap();
+    assert_eq!(c.get(fh, 0, 100), b"deep down");
+    for name in ["..", ".", "../private", "/shared"] {
+        assert_eq!(errno(c.look(ROOT_NODE, name)), libc::EINVAL, "{name:?}");
+    }
+    assert_eq!(errno(c.look(ROOT_NODE, "private")), libc::ENOENT);
+    let (up, _) = c.look(ROOT_NODE, "up").unwrap();
+    assert!(c.look(up, "x").is_err() && c.open(up, libc::O_RDONLY).is_err());
+    // It stays the same directory when another client moves it.
+    let (parent, name) = (w.walk("bob-open"), b"sub".to_vec());
+    w.call(&Request::Rename { parent, name, newparent: parent, newname: b"sub2".to_vec() }).unwrap();
+    w.dir(w.walk("bob-open"), "sub");
+    c.call(&Request::Reset).unwrap();
+    c.walk("deep/file");
+}
+
+/// The key could open any path. Whether the job's user could is what counts.
+#[test]
+#[ignore = "needs a cluster"]
+fn path_is_walked_as_the_job_user() {
+    let b = Broker::start(ALICE, &["--path", "alice"]);
+    b.connect().put(ROOT_NODE, "in-path", b"x");
+    let member = ["--groups", PROJECT, "--path", "project"];
+    Broker::start(ALICE, &member).connect().look(ROOT_NODE, "tool").unwrap();
+
+    let id = ALICE.to_string();
+    let fails = |path: &str| {
+        let dir = std::env::temp_dir().join(format!("broker-path-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o755)).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_cephfs-broker"))
+            .args(["--uid", &id, "--gid", &id, "--id", "admin", "--fs", "cephfs", "--root", "/shared"])
+            .args(["--keyring", "/etc/ceph/ceph.client.admin.keyring", "--connect-timeout", "5"])
+            .args(["--run-as-uid", RUN_AS, "--run-as-gid", RUN_AS, "--path", path, "--placeholder"])
+            .arg(&dir)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!out.status.success(), "{path:?}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("READY"), "{path:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    for (path, want) in [
+        ("bob/inside", "\"inside\": Permission denied"),
+        ("link", "\"link\": symbolic links are not followed"),
+        ("bob-open/public", "\"public\": Not a directory"),
+        ("missing", "\"missing\": No such file"),
+        ("../outside", "\"..\": Invalid argument"),
+        ("alice/../bob-open", "\"..\": Invalid argument"),
+        ("/outside", "\"\": Invalid argument"),
+        ("", "\"\": Invalid argument"),
+    ] {
+        let text = fails(path);
+        assert!(text.contains(want), "{path:?}: {text}");
+    }
+}
+
+#[test]
+#[ignore = "needs a cluster"]
 fn forged_ids_are_refused() {
     let b = Broker::start(ALICE, &[]);
     let c = b.connect();

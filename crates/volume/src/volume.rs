@@ -51,6 +51,14 @@ fn check_name(name: &str) -> Fallible<()> {
     Ok(())
 }
 
+/// The broker refuses these too; this reports them sooner.
+fn check_path(path: &str) -> Fallible<()> {
+    if path.len() > 4096 || path.contains('\0') || path.split('/').any(|n| ["", ".", ".."].contains(&n)) {
+        return Err(format!("option path must name a directory below the share, such as a/b, not {path:?}"));
+    }
+    Ok(())
+}
+
 fn unit(name: &str) -> String {
     format!("cephfs-volume-{name}.service")
 }
@@ -119,7 +127,7 @@ impl Volumes {
     pub fn create(&self, name: &str, opts: &HashMap<String, String>) -> Fallible<()> {
         let dir = self.dir(name)?;
         for key in opts.keys() {
-            if !["share", "user", "read_only"].contains(&key.as_str()) {
+            if !["share", "user", "path", "read_only"].contains(&key.as_str()) {
                 return Err(format!("unknown option {key}"));
             }
         }
@@ -130,6 +138,9 @@ impl Volumes {
         }
         if opts.get("read_only").is_some_and(|v| v != "true" && v != "false") {
             return Err("option read_only must be true or false".into());
+        }
+        if let Some(path) = opts.get("path") {
+            check_path(path)?;
         }
         // Report mistakes now rather than when the container starts.
         config::share(&self.opt.config, &opts["share"])?;
@@ -224,9 +235,13 @@ impl Volumes {
             "--".into(),
             self.opt.broker.display().to_string(),
         ];
-        let mut arg = |option: &str, value: &str| args.push(format!("--{option}={value}"));
+        // systemd would expand ${NAME}.
+        let mut arg = |option: &str, value: &str| args.push(format!("--{option}={}", value.replace('$', "$$")));
         arg("placeholder", &mnt.display().to_string());
         arg("root", &share.path);
+        if let Some(path) = opts.get("path") {
+            arg("path", path);
+        }
         arg("uid", &user.uid.to_string());
         arg("gid", &user.gid.to_string());
         if !user.groups.is_empty() {
@@ -282,7 +297,7 @@ impl Volumes {
 
 #[cfg(test)]
 mod tests {
-    use super::check_name;
+    use super::{check_name, check_path};
 
     #[test]
     fn names_are_safe_in_paths_and_units() {
@@ -291,6 +306,16 @@ mod tests {
         }
         for bad in ["", ".", "..", "-x", "a/b", "a b", "a@b", "a%i", &"a".repeat(129)] {
             assert!(check_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn paths_stay_below_the_share() {
+        for good in ["a", "a/alice", "a b/%i", "..a/.b", "-x"] {
+            assert!(check_path(good).is_ok(), "{good}");
+        }
+        for bad in ["", "/", "/a", "a/", "a//b", ".", "..", "a/..", "../a", "a/./b", "a\0b"] {
+            assert!(check_path(bad).is_err(), "{bad:?}");
         }
     }
 }

@@ -42,6 +42,7 @@ struct Handles {
 
 pub struct Broker {
     mount: Arc<Mount>,
+    root: Arc<Inode>,
     nodes: Mutex<Nodes>,
     handles: RwLock<Handles>,
     next: AtomicU64,
@@ -70,6 +71,20 @@ fn component(name: Vec<u8>) -> Result<CString> {
         return err(libc::ENAMETOOLONG);
     }
     CString::new(name).or_else(|_| err(libc::EINVAL))
+}
+
+/// Find the directory `path` names below `top` as the job's user would: each
+/// directory on the way must let that user through, and links are refused.
+pub fn descend(top: Inode, path: &str) -> std::result::Result<Inode, String> {
+    path.split('/').try_fold(top, |dir, name| {
+        let explain = |why: String| format!("cannot open {path:?} in the share: {name:?}: {why}");
+        let found = component(name.into()).and_then(|n| dir.lookup(&n)).map_err(|e| explain(e.to_string()))?;
+        match found.inode.kind() {
+            libc::S_IFDIR => Ok(found.inode),
+            libc::S_IFLNK => Err(explain("symbolic links are not followed".into())),
+            _ => Err(explain(Error::from_raw_os_error(libc::ENOTDIR).to_string())),
+        }
+    })
 }
 
 fn offset(off: u64) -> Result<i64> {
@@ -105,9 +120,18 @@ fn open_flags(flags: u32) -> Result<i32> {
 }
 
 impl Broker {
-    pub fn new(mount: Arc<Mount>, read_only: bool, uid: u32, groups: Vec<u32>, limits: Limits) -> Result<Self> {
+    /// Serve `root`, a directory of `mount`.
+    pub fn new(
+        mount: Arc<Mount>,
+        root: Inode,
+        read_only: bool,
+        uid: u32,
+        groups: Vec<u32>,
+        limits: Limits,
+    ) -> Result<Self> {
         let broker = Broker {
             mount,
+            root: Arc::new(root),
             nodes: Mutex::default(),
             handles: RwLock::default(),
             next: AtomicU64::new(ROOT_NODE + 1),
@@ -123,7 +147,7 @@ impl Broker {
     fn reset(&self) -> Result<()> {
         let old = std::mem::take(&mut *self.handles.write().unwrap());
         drop(old);
-        let inode = Arc::new(self.mount.root()?);
+        let inode = self.root.clone();
         let (_, vino) = inode.getattr()?;
         let mut fresh = Nodes::default();
         fresh.by_vino.insert(vino, ROOT_NODE);
