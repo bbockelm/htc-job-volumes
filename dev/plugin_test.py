@@ -163,12 +163,13 @@ def test_sandboxed_broker_moves_data():
     wait("volume gone", lambda: gone("d1"))
 
 
-def test_readahead():
+def test_share_settings():
     create("c1", "v5", "share=FAST", "user=alice")
     run("docker", "start", "c1")
     args, _ = process("v5")
     for a in ("client_readahead_max_bytes=67108864", "client_readahead_max_periods=0"):
         assert f"--ceph-option={a}" in args, (a, args)
+    assert "--max-nodes=3000000" in args, args
     run("docker", "rm", "-f", "c1")
     wait("broker gone", lambda: gone("v5"))
 
@@ -321,7 +322,7 @@ with open(CONF, "a") as f:
                                 ("FAST", "/shared", "admin"), ("PROJECTS", "/projects", "admin"), ("TYPO", "/shared", "admin")):
         f.write(f"{share}_PATH = {path}\n{share}_CEPH_CLIENT = {client}\n{share}_CEPH_FS = cephfs\n"
                 f"{share}_CEPH_KEYRING = /etc/ceph/ceph.client.admin.keyring\n")
-    f.write("FAST_READAHEAD_MB = 64\nTYPO_READAHEAD_MB = 64M\n")
+    f.write("FAST_READAHEAD_MB = 64\nFAST_MAX_FILES = 3000000\nTYPO_READAHEAD_MB = 64M\n")
 # Docker is already running, and must not need a restart.
 run("systemctl", "enable", "--now", "cephfs-volume-plugin.socket")
 run("docker", "pull", "-q", IMAGE)

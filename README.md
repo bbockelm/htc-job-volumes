@@ -42,7 +42,10 @@ STAGING_CEPH_CLIENT = staging
 STAGING_CEPH_KEYRING = /etc/ceph/ceph.client.staging.keyring
 ```
 
-Shares can also set `STAGING_CEPH_CONF`, `STAGING_CEPH_FS`, and `STAGING_READAHEAD_MB`, which is how far Ceph reads ahead of a job that reads a file in order. Ceph's own default is normally 16 MB; 64 can be faster on hard drives.
+Shares can also set `STAGING_CEPH_CONF` and `STAGING_CEPH_FS`, and:
+
+- `STAGING_READAHEAD_MB`: how far Ceph reads ahead of a job that reads a file in order. Ceph's own default is normally 16 MB; 64 can be faster on hard drives.
+- `STAGING_MAX_FILES`: how many files a VM can keep in its cache of names and attributes, by default 1000000. Each takes about 3 KB of the broker's memory, so raise `--memory-max` (below) along with it.
 
 Then enable the plugin. Docker does not need a restart.
 
@@ -142,7 +145,7 @@ Root in the guest cannot make device files or set file capabilities in the conta
 - Appending finds the real end of the file even if another machine has moved it. As with `ceph-fuse`, two machines that append at the same instant can still overwrite each other's data.
 - A file opened with `O_APPEND` cannot be mapped with `MAP_SHARED` on older guest kernels.
 - POSIX ACLs that others have set are enforced, but the job cannot see or change them. The guest kernel checks the ordinary mode first, so an ACL cannot give a job more than the mode shows for its user and groups.
-- A VM can keep about a million files in its cache of names and attributes, then gets `ENFILE` until it drops some. The same goes for the container's own files. Jobs that walk larger trees can hit this.
+- A VM can keep a million files in its cache of names and attributes (`MAX_FILES`), then gets `ENFILE` until it drops some. The container's own files have a separate limit of about a million. Jobs that walk larger trees can hit this.
 - Extended attributes need `--xattr` in `virtio_fs_extra_args`; only `user.*` can be set.
 
 ## Check a host

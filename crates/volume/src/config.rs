@@ -13,6 +13,8 @@ pub struct Share {
     pub fs: Option<String>,
     /// How far Ceph reads ahead of a sequential reader.
     pub readahead_mb: Option<u32>,
+    /// How many files one volume can keep track of at once.
+    pub max_files: Option<u32>,
 }
 
 /// Read again for each volume, so that changes need no restart.
@@ -34,13 +36,14 @@ fn parse(text: &str, name: &str) -> Fallible<Share> {
     let mut take = |suffix: &str| values.remove(&format!("{name}_{suffix}")).filter(|v| !v.is_empty());
     let (path, client, keyring) = (take("PATH"), take("CEPH_CLIENT"), take("CEPH_KEYRING"));
     let need = |value: Option<String>, suffix: &str| value.ok_or(format!("{name}_{suffix} is not set"));
-    let readahead_mb = match take("READAHEAD_MB") {
-        None => None,
+    let mut number = |suffix: &str| match take(suffix) {
+        None => Ok(None),
         Some(v) => match v.parse() {
-            Ok(n) if n > 0 => Some(n),
-            _ => return Err(format!("{name}_READAHEAD_MB must be a positive whole number, not {v:?}")),
+            Ok(n) if n > 0 => Ok(Some(n)),
+            _ => Err(format!("{name}_{suffix} must be a positive whole number, not {v:?}")),
         },
     };
+    let (readahead_mb, max_files) = (number("READAHEAD_MB")?, number("MAX_FILES")?);
     Ok(Share {
         path: need(path, "PATH")?,
         client: need(client, "CEPH_CLIENT")?,
@@ -48,6 +51,7 @@ fn parse(text: &str, name: &str) -> Fallible<Share> {
         conf: take("CEPH_CONF"),
         fs: take("CEPH_FS"),
         readahead_mb,
+        max_files,
     })
 }
 
@@ -67,9 +71,10 @@ mod tests {
     }
 
     #[test]
-    fn readahead_is_a_positive_number() {
-        let with = |v: &str| parse(&format!("A_PATH=/a\nA_CEPH_CLIENT=c\nA_CEPH_KEYRING=/k\nA_READAHEAD_MB = {v}\n"), "a");
+    fn numbers_are_positive() {
+        let with = |v: &str| parse(&format!("A_PATH=/a\nA_CEPH_CLIENT=c\nA_CEPH_KEYRING=/k\nA_READAHEAD_MB = {v}\nA_MAX_FILES = 5\n"), "a");
         assert_eq!(with("64").unwrap().readahead_mb, Some(64));
+        assert_eq!(with("64").unwrap().max_files, Some(5));
         assert_eq!(with("").unwrap().readahead_mb, None);
         for bad in ["0", "-1", "64M", "1.5"] {
             assert!(with(bad).unwrap_err().contains("A_READAHEAD_MB"), "{bad}");

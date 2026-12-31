@@ -316,6 +316,9 @@ impl Volumes {
             // Otherwise the smaller of the two limits applies.
             arg("ceph-option", "client_readahead_max_periods=0");
         }
+        if let Some(max) = share.max_files {
+            arg("max-nodes", &max.to_string());
+        }
         arg("run-as-uid", &run_as.uid.to_string());
         arg("run-as-gid", &run_as.gid.to_string());
         if opts.get("read_only").is_some_and(|v| v == "true") {
