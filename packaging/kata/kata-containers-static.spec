@@ -10,7 +10,7 @@
 
 Name:           kata-containers-static
 Version:        4.5.0
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        Kata Containers runtime (upstream static build, QEMU only)
 License:        Apache-2.0 AND GPL-2.0-only
 URL:            https://github.com/kata-containers/kata-containers
@@ -49,6 +49,16 @@ ln -s /opt/kata/runtime-rs/bin/containerd-shim-kata-v2 %{buildroot}%{_bindir}/co
 install -m 0644 opt/kata/share/defaults/kata-containers/runtime-rs/configuration-qemu-runtime-rs.toml \
     %{buildroot}%{_sysconfdir}/kata-containers/runtime-rs/configuration.toml
 
+# Upstream adds 32 MB to a container's memory limit, less than the guest itself
+# uses, and 0.2 CPUs, which rounds up to a whole one. With a CPU limit and no
+# memory limit, the VM has only the added memory and cannot boot with 32 MB.
+cat > %{buildroot}%{_sysconfdir}/kata-containers/runtime-rs/config.d/40-size.toml <<'EOT'
+# What the VM gets on top of the container's own limits.
+[hypervisor.qemu]
+overhead_memory = 512
+overhead_vcpus = 0.0
+EOT
+
 %files
 %defattr(-,root,root,-)
 /opt/kata
@@ -57,7 +67,11 @@ install -m 0644 opt/kata/share/defaults/kata-containers/runtime-rs/configuration
 %dir %{_sysconfdir}/kata-containers/runtime-rs
 %dir %{_sysconfdir}/kata-containers/runtime-rs/config.d
 %config(noreplace) %{_sysconfdir}/kata-containers/runtime-rs/configuration.toml
+%config(noreplace) %{_sysconfdir}/kata-containers/runtime-rs/config.d/40-size.toml
 
 %changelog
+* Thu Dec 31 2026 kata-cephfs maintainers - 4.5.0-2
+- Give the VM more memory than the container's limit, and as many CPUs
+
 * Wed Dec 30 2026 kata-cephfs maintainers - 4.5.0-1
 - Package upstream 4.5.0

@@ -54,8 +54,8 @@ def configure():
         assert name in readme, name
     # Faster than an administrator wants it.
     readme, n = re.subn(r"(NumVacatesByReason.StarterError > )5", r"\g<1>1", readme)
-    # KVM inside a VM cannot do --cpus, and without Kata there is no such runtime.
-    readme, m = re.subn(r"^(DOCKER_EXTRA_ARGUMENTS = .*?) --runtime=\S+ --cpus=4$", r"\1 " + ("--runtime=io.containerd.kata.v2" if KATA else ""), readme, flags=re.M)
+    # Without Kata there is no such runtime.
+    readme, m = re.subn(r"^(DOCKER_EXTRA_ARGUMENTS = .*?) --runtime=\S+ --cpus=4$", r"\g<0>" if KATA else r"\1", readme, flags=re.M)
     assert (n, m) == (1, 1), readme
     # The home directories.
     create = re.search(r"^docker volume create .*$", text, re.M)[0]
