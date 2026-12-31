@@ -1,0 +1,105 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  broker:
+    name: Lint and broker tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - &image
+        name: Build the dev image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: dev
+          load: true
+          tags: kata-cephfs-dev
+          cache-from: type=gha
+          cache-to: type=gha,mode=max,ignore-error=true
+      - run: dev/run cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: dev/run dev/test
+
+  guest:
+    name: QEMU guest tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      KATA_CEPHFS_DOCKER_ARGS: --device /dev/kvm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *buildx
+      - *image
+      - run: dev/run dev/e2e
+      - run: dev/run dev/e2e --xattr
+
+  package:
+    name: RPM for EL${{ matrix.el }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        el: [9, 10]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: packaging/build-el ${{ matrix.el }} tentacle amd64 out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rpm-el${{ matrix.el }}
+          path: out/x86_64/kata-cephfs-*.rpm
+          if-no-files-found: error
+
+  plugin:
+    name: Docker plugin tests on EL10
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *buildx
+      - *image
+      - &rpm
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rpm-el10
+          path: rpm
+      - run: dev/plugin-test rpm/kata-cephfs-[0-9]*.x86_64.rpm
+
+  kata:
+    name: Kata (experimental)
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *buildx
+      - *image
+      - *rpm
+      - id: kata
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: kata-rpm
+          key: kata-rpm-${{ hashFiles('packaging/build-kata', 'packaging/kata/**') }}
+      - name: Package Kata
+        if: steps.kata.outputs.cache-hit != 'true'
+        run: |
+          url=$(docker run --rm -v "$PWD/packaging/kata:/s:ro" almalinux:10 sh -c 'dnf -q -y install rpm-build >/dev/null 2>&1; rpmspec -P --target x86_64 /s/kata-containers-static.spec' | awk '/^Source0:/ {print $2}')
+          mkdir tarball && (cd tarball && curl -sSfLO --retry 3 "$url")
+          packaging/build-kata tarball/*.tar.zst built
+          mkdir -p kata-rpm && cp "$(find built -name 'kata-containers-static-*.rpm')" kata-rpm/
+      - run: sudo modprobe -a kvm vhost_vsock vhost_net && ls -l /dev/kvm /dev/vhost-vsock /dev/vhost-net
+      - run: dev/kata-test rpm/kata-cephfs-[0-9]*.x86_64.rpm kata-rpm/*.rpm

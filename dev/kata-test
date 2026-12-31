@@ -1,0 +1,43 @@
+#!/bin/sh
+# Run a Docker container under Kata itself, with a CephFS volume. Needs an
+# x86_64 host with KVM and the vhost_vsock and vhost_net modules:
+#   dev/kata-test KATA-CEPHFS-RPM KATA-CONTAINERS-STATIC-RPM
+set -e
+. "$(dirname "$0")/el10.sh"
+docker cp -q "$2" $id-el:/tmp/kata.rpm
+docker exec -i $id-el sh -s <<'SCRIPT'
+until systemctl is-active -q docker; do sleep 1; done
+set -e
+rpm -i /tmp/kata.rpm /tmp/kata-cephfs.rpm
+groupadd -g 2000 project && useradd -M -u 1001 -G project alice
+printf '%s\n' 'T_PATH = /shared/alice' 'T_CEPH_CLIENT = admin' 'T_CEPH_FS = cephfs' \
+	'T_CEPH_KEYRING = /etc/ceph/ceph.client.admin.keyring' >> /etc/kata-cephfs.conf
+systemctl enable -q --now cephfs-volume-plugin.socket
+mkdir -p /ceph && ceph-fuse --id admin --client_fs cephfs /ceph >/dev/null 2>&1
+docker pull -q busybox
+
+bad=0
+check() { # NAME WANT GOT
+	if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: wanted '$2', got '$3'"; bad=$((bad+1)); fi
+}
+kata() { timeout 120 docker run --rm --runtime io.containerd.kata.v2 "$@" 2>&1 || true; }
+volume() { echo "type=volume,source=$1,target=/data,volume-nocopy,volume-driver=cephfs,volume-opt=share=T,volume-opt=user=alice"; }
+
+kernel=$(basename "$(readlink -f /opt/kata/share/kata-containers/vmlinux.container)" | sed 's/^vmlinux-//; s/-[0-9]*$//')
+check "container runs on Kata's kernel" "$kernel" "$(kata busybox uname -r)"
+check "VM has the CPUs asked for" 2 "$(kata --cpus 2 busybox nproc)"
+check "names resolve" yes "$(kata busybox sh -c 'nslookup github.com >/dev/null 2>&1 && echo yes')"
+check "job writes and reads CephFS" "hello 1001" \
+	"$(kata --user 1001:1001 --mount "$(volume v1)" busybox sh -c 'echo hello > /data/k && echo $(cat /data/k) $(stat -c %u /data/k)')"
+check "data reached Ceph" "hello 1001" "$(cat /ceph/shared/alice/k) $(stat -c %u /ceph/shared/alice/k)"
+echo from-outside > /ceph/shared/alice/o && chown 1001 /ceph/shared/alice/o
+check "job sees outside changes" from-outside "$(kata --user 1001:1001 --mount "$(volume v2)" busybox cat /data/o)"
+i=0; while [ -n "$(ls -A /run/kata-cephfs/volumes)" ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
+check "nothing is left behind" "" "$(ls -A /run/kata-cephfs/volumes)"
+if [ $bad != 0 ]; then
+	ls -l /dev/kvm /dev/vhost-vsock /dev/vhost-net
+	journalctl --no-pager -n 80
+fi
+echo "$bad failed"
+exit $bad
+SCRIPT

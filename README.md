@@ -122,4 +122,7 @@ docker build -t kata-cephfs-dev dev
 dev/run dev/test    # broker tests against a throwaway Ceph cluster
 dev/run dev/e2e     # the same cluster, from inside a QEMU guest
 dev/plugin-test RPM # the packaged plugin with Docker and systemd on EL10
+dev/kata-test RPM KATA-RPM # a container under Kata; needs x86_64 with KVM
 ```
+
+CI runs all of these. Publishing a GitHub release attaches that version's RPMs to it.

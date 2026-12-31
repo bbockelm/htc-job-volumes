@@ -5,7 +5,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential pkg-config clang libclang-dev ca-certificates curl git \
       libcephfs-dev libseccomp-dev libcap-ng-dev \
       ceph-mon ceph-osd ceph-mds ceph-mgr ceph-common \
-      qemu-system-arm qemu-utils \
+      qemu-utils $([ "$(dpkg --print-architecture)" = arm64 ] && echo qemu-system-arm || echo qemu-system-x86) \
       busybox-static cpio kmod procps strace attr python3 fio util-linux uuid-runtime \
     && (apt-get install -y --no-install-recommends linux-image-$(dpkg --print-architecture) || true) \
     && rm -rf /var/lib/apt/lists/*

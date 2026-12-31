@@ -1,0 +1,32 @@
+name: Release
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+  publish:
+    name: Attach RPMs
+    needs: ci
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rpm-el*
+          path: rpms
+          merge-multiple: true
+      - name: Check that the packages are this release
+        run: |
+          for el in 9 10; do ls rpms/kata-cephfs-"${TAG#v}"-*.el"$el"*.x86_64.rpm; done
+      - run: |
+          (cd rpms && sha256sum -- *.rpm > SHA256SUMS)
+          gh release upload "$TAG" rpms/*

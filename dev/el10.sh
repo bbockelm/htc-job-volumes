@@ -1,0 +1,31 @@
+# Sourced by the tests that need Docker and systemd on Enterprise Linux 10, with
+# the package's path as $1. Starts a throwaway cluster in $id-ceph and an EL10
+# host in $id-el; both go away on exit.
+rpm=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+here=$(cd "$(dirname "$0")/.." && pwd)
+id=kcfs-plugin-$$
+cleanup() {
+	docker rm -f -v $id-ceph $id-el >/dev/null 2>&1 || true
+	docker network rm $id >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+docker network create $id >/dev/null
+docker run -d --init --name $id-ceph --network $id --ulimit nofile=1048576 --shm-size 1g \
+	-v "$here":/work:ro kata-cephfs-dev sleep 1800 >/dev/null
+docker build -q -t kata-cephfs-el10-docker - >/dev/null <<'DOCKERFILE'
+FROM debian:trixie-slim AS qemu
+RUN apt-get -qq update && apt-get -qq install -y --no-install-recommends qemu-system-x86 >/dev/null 2>&1
+FROM almalinux:10
+COPY --from=qemu / /deb/
+RUN dnf -q -y install epel-release centos-release-ceph-tentacle && \
+    curl -sSfo /etc/yum.repos.d/docker-ce.repo https://download.docker.com/linux/centos/docker-ce.repo && \
+    dnf -q -y install systemd docker-ce-29.10.2 libcephfs2 libseccomp libcap-ng python3 iptables-nft procps-ng ceph-fuse && \
+    systemctl enable docker && mkdir -p /etc/docker && \
+    echo '{"storage-driver": "overlay2"}' > /etc/docker/daemon.json
+CMD ["/sbin/init"]
+DOCKERFILE
+# Privileged, for Docker inside Docker.
+docker run -d --name $id-el --network $id --privileged --cgroupns private --shm-size 4g -v /var/lib/docker -v /var/lib/containerd \
+	-v "$here/dev":/dev-scripts:ro -v "$rpm":/tmp/kata-cephfs.rpm:ro kata-cephfs-el10-docker >/dev/null
+docker exec $id-ceph sh -c 'dev/ceph-start && python3 dev/populate.py' >/dev/null 2>&1
+docker exec $id-ceph tar c -C /etc ceph | docker exec -i $id-el tar x -C /etc
