@@ -41,8 +41,8 @@ struct Opt {
     /// Seconds to wait for Ceph; Docker itself gives up after 120
     #[arg(long, default_value_t = 90)]
     mount_timeout: u32,
-    /// Seconds to wait for a volume's data to reach Ceph, for the htcondor
-    /// option; Docker itself gives up after 60
+    /// Seconds to wait for a volume's data to reach Ceph, for the htcondor and
+    /// report options; Docker itself gives up after 60
     #[arg(long, default_value_t = 45)]
     unmount_timeout: u32,
     #[arg(long, default_value = "/run/docker.sock")]
@@ -75,8 +75,11 @@ fn dispatch(volumes: &volume::Volumes, method: &str, call: Call) -> Fallible<Val
         "/VolumeDriver.Mount" => json!({ "Mountpoint": volumes.mount(name)? }),
         "/VolumeDriver.Path" => json!({ "Mountpoint": volumes.get(name)? }),
         "/VolumeDriver.Get" => json!({ "Volume": describe(name, volumes.get(name)?) }),
-        // A volume serves one container, so it ends with that container.
-        "/VolumeDriver.Unmount" | "/VolumeDriver.Remove" => {
+        "/VolumeDriver.Unmount" => {
+            volumes.unmount(name)?;
+            json!({})
+        }
+        "/VolumeDriver.Remove" => {
             volumes.remove(name)?;
             json!({})
         }
@@ -99,6 +102,7 @@ fn serve(volumes: &volume::Volumes, mut request: Request) {
             .and_then(|call| dispatch(volumes, &method, call)),
     };
     let reply = result.unwrap_or_else(|e| {
+        let e = volume::one_line(&e);
         // Docker asks about volumes it has not created yet, so this is routine.
         if method != "/VolumeDriver.Get" {
             eprintln!("{method}: {e}");

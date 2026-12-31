@@ -2,7 +2,7 @@
 %global kataconf %{_sysconfdir}/kata-containers/runtime-rs/config.d
 
 Name:           kata-cephfs
-Version:        0.2.8
+Version:        0.2.9
 Release:        1%{?dist}
 Summary:        CephFS volumes for Kata Containers through per-job libcephfs brokers
 License:        Apache-2.0 AND BSD-3-Clause
@@ -70,6 +70,11 @@ install -D -m 0644 packaging/el/sysusers.conf %{buildroot}%{_sysusersdir}/%{name
 %{_sysusersdir}/%{name}.conf
 
 %changelog
+* Thu Dec 31 2026 kata-cephfs maintainers - 0.2.9-1
+- Add the report option, for programs that call the volume plugin themselves:
+  Unmount fails if data did not reach Ceph, or if the volume was still in use
+- Keep the volume plugin's errors to one line of limited length
+
 * Thu Dec 31 2026 kata-cephfs maintainers - 0.2.8-1
 - Say in the README how much memory Kata's VMs need; no change in the programs
 

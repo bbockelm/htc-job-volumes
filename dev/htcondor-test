@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run Docker universe jobs in a small HTCondor pool, configured as the README
 # says, with volumes from a throwaway cluster:
-#   dev/htcondor-test out/aarch64/kata-cephfs-0.2.8-1.el10.aarch64.rpm
+#   dev/htcondor-test out/aarch64/kata-cephfs-0.2.9-1.el10.aarch64.rpm
 # With the package of Kata Containers as well, the jobs run in VMs and use the
 # volumes themselves; that needs what dev/kata-test needs. Without it, the test
 # takes the VM's place.

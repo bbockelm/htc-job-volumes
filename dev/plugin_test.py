@@ -1,5 +1,5 @@
 """Runs in the Enterprise Linux container of dev/plugin-test."""
-import os, re, socket, stat, subprocess, sys, time
+import http.client, json, os, re, socket, stat, subprocess, sys, threading, time
 
 CONF = "/etc/kata-cephfs.conf"
 STATE = "/run/kata-cephfs/volumes"
@@ -212,6 +212,71 @@ def test_htcondor_learns_of_failures():
     assert code != 0 and "the job runs as user 1002, not as alice" in out, out
 
 
+def ask(method, name, **opts):
+    """Call the plugin without Docker; return what it says went wrong."""
+    c = http.client.HTTPConnection("plugin", timeout=60)
+    c.sock = socket.socket(socket.AF_UNIX)
+    c.sock.settimeout(60)
+    c.sock.connect("/run/kata-cephfs/plugin.sock")
+    c.request("POST", f"/VolumeDriver.{method}", json.dumps({"Name": name, "ID": "1", "Opts": opts}))
+    return json.loads(c.getresponse().read()).get("Err", "")
+
+
+def mounted(name):
+    for method in ("Create", "Mount"):
+        said = ask(method, name, share="SHARED", user="alice", report="true")
+        assert said == "", said
+
+
+def test_caller_learns_of_failures():
+    # Written, but neither synced nor closed.
+    mounted("r1")
+    control = router("r1", greet=False)
+    files = Files(control)
+    files.write(files.lookup(1, b"alice"), b"r1", os.urandom(3 << 20), sync=False)
+    control.close()
+    files.close()
+    assert ask("Unmount", "r1") == ""
+    assert os.path.exists(f"{STATE}/r1"), "the answer must stay available"
+    assert [ask("Unmount", "r1"), ask("Remove", "r1")] == ["", ""]
+    wait("volume gone", lambda: gone("r1"))
+    # The guest never looked.
+    mounted("r2")
+    assert "--connect-timeout=0" in process("r2")[0]
+    assert [ask("Unmount", "r2"), ask("Remove", "r2")] == ["", ""]
+    # Never mounted, or not there.
+    assert ask("Create", "r3", share="SHARED", user="alice", report="true") == ""
+    assert [ask(m, "r3") for m in ("Unmount", "Remove", "Unmount", "Remove")] == [""] * 4
+    # The answer outlives the plugin.
+    mounted("r4")
+    os.kill(int(run("systemctl", "show", "-P", "MainPID", "cephfs-volume-r4.service")), 9)
+    died = "CephFS volume r4: its broker died"
+    assert ask("Unmount", "r4") == died
+    run("systemctl", "restart", "cephfs-volume-plugin.service")
+    assert [ask("Unmount", "r4"), ask("Remove", "r4"), ask("Unmount", "r4")] == [died, "", ""]
+    # A volume can be used again before it is removed.
+    mounted("r5")
+    assert [ask(m, "r5") for m in ("Unmount", "Mount", "Unmount", "Remove")] == [""] * 4
+    wait("volumes gone", lambda: all(gone(f"r{i}") for i in range(2, 6)))
+    # The guest is not done. That stays a failure, even once it has gone.
+    mounted("r8")
+    control = router("r8", greet=False)
+    files = Files(control)
+    files.write(files.lookup(1, b"alice"), b"r8", b"some of it")
+    in_use = "CephFS volume r8: it was still in use"
+    assert ask("Unmount", "r8") == in_use
+    control.close()
+    files.close()
+    assert [ask("Unmount", "r8"), ask("Remove", "r8")] == [in_use, ""]
+    # It is just about to go.
+    mounted("r9")
+    control = router("r9")
+    threading.Timer(2, control.close).start()
+    assert [ask("Unmount", "r9"), ask("Remove", "r9")] == ["", ""]
+    wait("volumes gone", lambda: gone("r8") and gone("r9"))
+    assert "exclude each other" in ask("Create", "r6", share="SHARED", user="alice", report="true", htcondor="true")
+
+
 def test_share_settings():
     create("c1", "v5", "share=FAST", "user=alice")
     run("docker", "start", "c1")
@@ -380,6 +445,19 @@ def test_unreachable_ceph_is_given_up_on():
         assert time.time() - start < 30
     finally:
         dropped.__exit__()
+    mounted("r7")
+    control = router("r7", greet=False)
+    files = Files(control)
+    fh = files.write(files.lookup(1, b"alice"), b"r7", b"start", sync=False)
+    with unreachable():
+        assert files.call(16, fh, 0, 100000, 0, 0) == [6, 100000]
+        control.close()
+        files.close()
+        said = ask("Unmount", "r7")
+        assert said == "CephFS volume r7: its data was not written within 6 seconds", said
+    # Now it is.
+    wait("the data", lambda: ask("Unmount", "r7") == "", 60)
+    assert ask("Remove", "r7") == ""
     create("c1", "v9", "share=SHARED", "user=alice")
     run("docker", "start", "c1")
     assert run("systemctl", "show", "-P", "TasksMax", "cephfs-volume-v9.service") == "300"

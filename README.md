@@ -64,7 +64,8 @@ docker run --runtime io.containerd.kata.v2 --mount \
 | `read_only` | `true` to refuse all changes. |
 | `nosuid`, `nodev`, `noexec` | `true` for the effect of the mount option of that name; [see below](#mount-options). |
 | `peer_uid` | User, or its number, that `virtiofsd-ceph` runs as, if not root; [see below](#without-root). |
-| `htcondor` | `true` to have HTCondor run the job again if CephFS failed under it; see below. |
+| `htcondor` | `true` to have HTCondor run the job again if CephFS failed under it; [see below](#when-cephfs-fails-under-a-job). |
+| `report` | `true` to have `Unmount` fail if CephFS failed; for programs that call the plugin themselves; [see below](#use-the-plugin-without-docker). |
 
 The user must be allowed to pass through each directory above `path`, and no part of `path` may be a symbolic link. If the directory is missing or out of reach, the container does not start.
 
@@ -191,6 +192,19 @@ The starter does not remove the container of a failed attempt. The startd does s
 ```sh
 docker container prune -f --filter label=org.htcondorproject=True --filter until=1h
 ```
+
+## Use the plugin without Docker
+
+A program that starts virtual machines itself can call the plugin as Docker does, with [Docker's protocol](https://docs.docker.com/engine/extend/plugins_volume/) on `/run/kata-cephfs/plugin.sock`: `Create`, `Mount`, then `Unmount` and `Remove`.
+
+With `report=true`, it learns whether the job's data can be trusted:
+
+- Call `Unmount` after the virtual machine and `virtiofsd-ceph` have ended. If `virtiofsd-ceph` is still connected 5 seconds later, `Unmount` stops the broker and fails: "it was still in use". Otherwise, it answers when all data is in Ceph. If something went wrong, or the data was not written within 45 seconds, `Err` says why, on one line. The [same things](#when-cephfs-fails-under-a-job) count as failures as for `htcondor=true`.
+- The volume stays until `Remove`. Before that, `Unmount` can be called again, for example if its answer was lost. If the data was only late, it may then succeed.
+- `Remove` does not wait, and does not say whether the data was written.
+- The broker waits for the guest without a time limit, so always end with `Unmount` and `Remove`, even if the virtual machine did not start.
+
+Allow more than 45 seconds for the answer. Docker does not pass it on, so do not use `report` with Docker.
 
 ## Use without Docker's plugin
 

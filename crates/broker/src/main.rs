@@ -23,6 +23,8 @@ use std::{mem, process, ptr, thread};
 
 /// Seconds to wait for an unmount with nothing left to write.
 const UNMOUNT_TIMEOUT: u64 = 20;
+/// Seconds that a router which is just exiting gets to finish.
+const LEAVE_TIMEOUT: i32 = 5;
 
 type Fallible<T> = Result<T, String>;
 
@@ -56,6 +58,9 @@ struct Opt {
     /// or else what went wrong
     #[arg(long)]
     report: Option<PathBuf>,
+    /// Report a failure if told to stop while the router is still connected
+    #[arg(long)]
+    must_be_unused: bool,
     /// Refuse all changes
     #[arg(long)]
     read_only: bool,
@@ -230,6 +235,12 @@ fn wait(fd: &OwnedFd, signals: &OwnedFd, deadline: Option<Instant>) -> io::Resul
             }
         }
     }
+}
+
+/// Whether the router goes away in time.
+fn leaves(control: &OwnedFd, seconds: i32) -> bool {
+    let mut fd = libc::pollfd { fd: control.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    unsafe { libc::poll(&mut fd, 1, seconds * 1000) > 0 }
 }
 
 /// Block SIGTERM and SIGINT in every thread and receive them here instead.
@@ -463,7 +474,11 @@ fn run(opt: Opt) -> Fallible<()> {
     });
 
     // The router never writes here, so any event means it has gone.
-    wait(&control, &signals, None).map_err(io)?;
+    let gone = wait(&control, &signals, None).map_err(io)?;
+    if !gone && opt.must_be_unused && !leaves(&control, LEAVE_TIMEOUT) {
+        // The guest may have more to write, and we are about to stop it.
+        outcome::failed("it was still in use");
+    }
     // systemd is told not to kill us, so nothing else ends a stop that hangs.
     exit_after(opt.stop_timeout, "gave up on writing data back to Ceph", 1);
     for sock in &ours {

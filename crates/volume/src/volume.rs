@@ -139,6 +139,26 @@ fn look_up(name: &str) -> Fallible<User> {
     Ok(User { uid: pw.pw_uid, gid: pw.pw_gid, groups })
 }
 
+fn options(file: PathBuf) -> Fallible<HashMap<String, String>> {
+    let text = fs::read(&file).map_err(context(file.display()))?;
+    serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+fn is_set(opts: &HashMap<String, String>, key: &str) -> bool {
+    opts.get(key).is_some_and(|v| v == "true")
+}
+
+/// Errors end up in logs and in what HTCondor tells its users.
+pub fn one_line(text: &str) -> String {
+    const MAX: usize = 500;
+    let words: Vec<_> = text.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect();
+    let line = words.join(" ");
+    match line.char_indices().nth(MAX) {
+        Some((end, _)) => format!("{}...", &line[..end]),
+        None => line,
+    }
+}
+
 /// The user that the router runs as: a name or a number.
 fn peer(value: &str) -> Fallible<u32> {
     if value.starts_with(|c: char| c.is_ascii_digit()) {
@@ -184,7 +204,7 @@ impl Volumes {
     pub fn create(&self, name: &str, opts: &HashMap<String, String>) -> Fallible<()> {
         let dir = self.dir(name)?;
         for key in opts.keys() {
-            if !["share", "user", "path", "show", "read_only", "nosuid", "nodev", "noexec", "peer_uid", "htcondor"].contains(&key.as_str()) {
+            if !["share", "user", "path", "show", "read_only", "nosuid", "nodev", "noexec", "peer_uid", "htcondor", "report"].contains(&key.as_str()) {
                 return Err(format!("unknown option {key}"));
             }
         }
@@ -193,10 +213,13 @@ impl Volumes {
                 return Err(format!("option {key} is required"));
             }
         }
-        for key in ["read_only", "nosuid", "nodev", "noexec", "htcondor"] {
+        for key in ["read_only", "nosuid", "nodev", "noexec", "htcondor", "report"] {
             if opts.get(key).is_some_and(|v| v != "true" && v != "false") {
                 return Err(format!("option {key} must be true or false"));
             }
+        }
+        if is_set(opts, "htcondor") && is_set(opts, "report") {
+            return Err("options htcondor and report exclude each other".into());
         }
         if let Some(path) = opts.get("path") {
             check_path(path)?;
@@ -273,15 +296,12 @@ impl Volumes {
     }
 
     fn start(&self, name: &str, mnt: &Path, timeout: Duration) -> Fallible<()> {
-        let file = mnt.with_file_name("options");
-        let text = fs::read(&file).map_err(context(file.display()))?;
-        let opts: HashMap<String, String> =
-            serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+        let opts = options(mnt.with_file_name("options"))?;
         let share = config::share(&self.opt.config, &opts["share"])?;
         let user = look_up(&opts["user"])?;
         let run_as = look_up(&self.opt.broker_user)?;
 
-        if opts.get("htcondor").is_some_and(|v| v == "true") {
+        if is_set(&opts, "htcondor") {
             let scratch = htcondor::scratch(&self.opt.docker_socket, name)?;
             let owner = fs::metadata(&scratch).map_err(context(scratch.display()))?.uid();
             if owner != user.uid {
@@ -356,14 +376,23 @@ impl Volumes {
         if let Some(max) = share.max_files {
             arg("max-open-nodes", &max.to_string());
         }
+        if is_set(&opts, "report") {
+            // The guest may never look at the volume, which is no failure, or
+            // do so late. Whoever asks for reports ends the volume as well.
+            arg("connect-timeout", "0");
+        }
         arg("run-as-uid", &run_as.uid.to_string());
         arg("run-as-gid", &run_as.gid.to_string());
         for (key, option) in
             [("read_only", "--read-only"), ("nosuid", "--nosuid"), ("nodev", "--nodev"), ("noexec", "--noexec")]
         {
-            if opts.get(key).is_some_and(|v| v == "true") {
+            if is_set(&opts, key) {
                 args.push(option.into());
             }
+        }
+
+        if is_set(&opts, "report") {
+            args.push("--must-be-unused".into());
         }
 
         // A failed unit of this name may be left from an earlier attempt.
@@ -400,9 +429,29 @@ impl Volumes {
                     return Err(format!("its data was not written within {} seconds", self.opt.unmount_timeout));
                 }
                 "" => thread::sleep(Duration::from_millis(100)),
-                why => return Err(why.into()),
+                why => return Err(one_line(why)),
             }
         }
+    }
+
+    /// End the use of a volume. With the report option, fail unless all data
+    /// is in Ceph, and keep the volume: a caller that missed the answer can ask
+    /// again, until it removes the volume.
+    pub fn unmount(&self, name: &str) -> Fallible<()> {
+        let dir = self.dir(name)?;
+        let file = dir.join("options");
+        if !file.exists() || !is_set(&options(file)?, "report") {
+            // A volume serves one container, so it ends with that container.
+            return self.remove(name);
+        }
+        let _busy = self.claim(name)?;
+        systemctl(&["stop", "--no-block", &unit(name)])?;
+        let report = dir.join("report");
+        if !report.exists() {
+            // Never mounted.
+            return Ok(());
+        }
+        self.wait_for_data(name, &report).map_err(|why| format!("CephFS volume {name}: {why}"))
     }
 
     pub fn remove(&self, name: &str) -> Fallible<()> {
@@ -437,7 +486,7 @@ impl Volumes {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_name, check_path, check_show};
+    use super::{check_name, check_path, check_show, one_line};
 
     #[test]
     fn names_are_safe_in_paths_and_units() {
@@ -447,6 +496,13 @@ mod tests {
         for bad in ["", ".", "..", "-x", "a/b", "a b", "a@b", "a%i", &"a".repeat(129)] {
             assert!(check_name(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn errors_fit_on_a_line() {
+        assert_eq!(one_line("a  b\n\tc\x1b[1m\n"), "a b c [1m");
+        assert_eq!(one_line(&"é".repeat(500)), "é".repeat(500));
+        assert_eq!(one_line(&"é".repeat(501)), "é".repeat(500) + "...");
     }
 
     #[test]
