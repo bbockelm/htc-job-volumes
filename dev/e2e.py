@@ -43,7 +43,7 @@ def broker(name, *args):
     holder = f"{top}/{name}"
     os.mkdir(holder, 0o755)
     p = subprocess.Popen(
-        [BIN + "/cephfs-broker", "--placeholder", holder, "--root", "/shared", "--uid", "1001", "--gid", "1001",
+        [BIN + "/cephfs-broker", "--placeholder", holder, "--root", "/shared", "--uid", "1001", "--gid", "1001", "--groups", "2000",
          "--id", "admin", "--keyring", "/etc/ceph/ceph.client.admin.keyring", "--fs", "cephfs",
          "--run-as-uid", "990", "--run-as-gid", "990", *args], stdout=subprocess.PIPE, text=True)
     procs.append(p)
@@ -128,7 +128,7 @@ try:
     # Kata's arguments, plus its default extra ones and a larger thread pool.
     fsd = subprocess.Popen(
         [BIN + "/virtiofsd-ceph", "--cache=auto", "--shared-dir=" + share, f"--fd={fd}",
-         "--thread-pool-size=8", "--announce-submounts", *(["--xattr"] if XATTR else [])], pass_fds=[fd])
+         "--thread-pool-size=256", "--announce-submounts", *(["--xattr"] if XATTR else [])], pass_fds=[fd])
     procs.append(fsd)
     listener.close()
     time.sleep(1)

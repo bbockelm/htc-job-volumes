@@ -108,7 +108,7 @@ impl Ops for Client {
         for (i, chunk) in data.chunks(LANE_BUF).enumerate() {
             let mut lane = self.hold();
             lane.shared().write_all_at(chunk, 0).unwrap();
-            let req = Request::Write { fh, off: (i * LANE_BUF) as u64, len: chunk.len() as u32 };
+            let req = Request::Write { fh, off: (i * LANE_BUF) as u64, len: chunk.len() as u32, append: false };
             assert_eq!(lane.call(&req).unwrap(), Reply::Count(chunk.len() as u64));
         }
         self.call(&Request::Release { fh }).unwrap();
@@ -154,7 +154,7 @@ fn acts_only_as_the_job_user() {
 
     // A read-only handle must not write.
     let mut lane = c.hold();
-    assert_eq!(errno(lane.call(&Request::Write { fh, off: 0, len: 4 })), libc::EBADF);
+    assert_eq!(errno(lane.call(&Request::Write { fh, off: 0, len: 4, append: false })), libc::EBADF);
     drop(lane);
     assert_eq!(c.get(fh, 0, 100), b"bob's public");
 
@@ -165,7 +165,7 @@ fn acts_only_as_the_job_user() {
         set(SET_SIZE, SetAttr::default()),
         set(SET_MTIME, SetAttr::default()),
     ] {
-        let e = errno(c.call(&Request::Setattr { node: public, set: s }));
+        let e = errno(c.call(&Request::Setattr { node: public, set: s, fh: None }));
         assert!(e == libc::EPERM || e == libc::EACCES, "{s:?}: {e}");
     }
     let parent = c.walk("bob-open");
@@ -179,7 +179,7 @@ fn acts_only_as_the_job_user() {
     let (_, attr) = c.look(home, "mine").unwrap();
     assert_eq!((attr.uid, attr.gid), (ALICE, ALICE));
     let give = SetAttr { valid: SET_UID, uid: BOB, ..Default::default() };
-    assert_eq!(errno(c.call(&Request::Setattr { node: mine, set: give })), libc::EPERM);
+    assert_eq!(errno(c.call(&Request::Setattr { node: mine, set: give, fh: None })), libc::EPERM);
 }
 
 #[test]
@@ -244,7 +244,7 @@ fn forged_ids_are_refused() {
     let f = c.put(home, "range", b"abc");
     let fh = c.open(f, libc::O_RDWR).unwrap();
     assert_eq!(errno(c.call(&Request::Read { fh, off: 0, len: LANE_BUF as u32 + 1 })), libc::EINVAL);
-    assert_eq!(errno(c.call(&Request::Write { fh, off: 0, len: u32::MAX })), libc::EINVAL);
+    assert_eq!(errno(c.call(&Request::Write { fh, off: 0, len: u32::MAX, append: false })), libc::EINVAL);
     assert_eq!(errno(c.call(&Request::Read { fh, off: u64::MAX, len: 1 })), libc::EINVAL);
     let device = Request::Mknod { parent: home, name: b"dev".to_vec(), mode: libc::S_IFBLK | 0o666 };
     assert_eq!(errno(c.call(&device)), libc::EPERM);
@@ -388,6 +388,19 @@ fn nodes_follow_inodes_and_lookups() {
     c.call(&Request::Forget { nodes: vec![(a, 1)] }).unwrap();
     assert_eq!(c.get(fh, 0, 100), b"linked");
 
+    // Closing a deleted file is no reason for an error.
+    let a = c.put(dir, "gone", b"");
+    let written = c.open(a, libc::O_RDWR).unwrap();
+    c.call(&Request::Unlink { parent: dir, name: b"gone".to_vec() }).unwrap();
+    for req in [
+        Request::Write { fh: written, off: 0, len: 5000, append: false },
+        Request::Flush { fh: written },
+        Request::Fsync { fh: written, datasync: false },
+        Request::Flush { fh: written },
+    ] {
+        c.call(&req).unwrap();
+    }
+
     c.call(&Request::Reset).unwrap();
     assert_eq!(errno(c.call(&Request::Read { fh, off: 0, len: 1 })), libc::EBADF);
     assert_eq!(errno(c.call(&Request::Getattr { node: dir })), libc::ESTALE);
@@ -405,12 +418,12 @@ fn read_only_refuses_changes() {
     assert_eq!(c.get(fh, 0, 100), b"bob's secret");
     let set = SetAttr { valid: SET_SIZE, ..Default::default() };
     for req in [
-        Request::Setattr { node: file, set },
+        Request::Setattr { node: file, set, fh: None },
         Request::Open { node: file, flags: libc::O_RDWR as u32 },
         Request::Open { node: file, flags: (libc::O_RDONLY | libc::O_TRUNC) as u32 },
         Request::Unlink { parent: dir, name: b"secret".to_vec() },
         Request::Create { parent: dir, name: b"n".to_vec(), mode: 0o600, flags: 0 },
-        Request::Write { fh, off: 0, len: 1 },
+        Request::Write { fh, off: 0, len: 1, append: false },
         Request::Setxattr { node: file, name: b"user.x".to_vec(), value: vec![], flags: 0 },
     ] {
         assert_eq!(errno(c.call(&req)), libc::EROFS, "{req:?}");
@@ -500,6 +513,252 @@ fn refuses_unsafe_options() {
     assert!(fails(&[&ids("5", "0")[..], &["/x"]].concat()).contains("--run-as-uid"));
     assert!(fails(&[&ids("5", "5")[..], &["/x"]].concat()).contains("--run-as-uid"));
     assert!(fails(&[&ids("5", "990")[..], &["/x/../y"]].concat()).contains("--root"));
+}
+
+#[test]
+#[ignore = "needs a cluster"]
+fn appends_go_to_the_real_end() {
+    let (one, two) = (Broker::start(ALICE, &[]), Broker::start(ALICE, &[]));
+    let (a, b) = (one.connect(), two.connect());
+    let node = a.put(a.walk("alice"), "log", b"");
+    let flags = libc::O_WRONLY | libc::O_APPEND;
+    let clients = [(&a, a.open(node, flags).unwrap()), (&b, b.open(b.walk("alice/log"), flags).unwrap())];
+    let mut want = String::new();
+    for i in 0..40 {
+        let (c, fh) = clients[i % 2];
+        let line = format!("line {i}\n");
+        let mut lane = c.hold();
+        lane.shared().write_all_at(line.as_bytes(), 0).unwrap();
+        // As if the guest had never heard of the other's lines.
+        let req = Request::Write { fh, off: 0, len: line.len() as u32, append: true };
+        assert_eq!(lane.call(&req).unwrap(), Reply::Count(line.len() as u64));
+        want += &line;
+    }
+    let fh = a.open(node, libc::O_RDONLY).unwrap();
+    assert_eq!(String::from_utf8(a.get(fh, 0, 10_000)).unwrap(), want);
+}
+
+#[test]
+#[ignore = "needs a cluster"]
+fn lost_writes_are_reported_to_every_open_file() {
+    let b = Broker::start(ALICE, &[]);
+    let c = b.connect();
+    let node = c.put(c.walk("alice"), "lost", b"");
+    let open = || c.open(node, libc::O_RDWR).unwrap();
+    let (writer, flusher, reader) = (open(), open(), c.open(node, libc::O_RDONLY).unwrap());
+    let Reply::Bytes(id) = c.call(&Request::Getxattr { node, name: b"ceph.client_id".to_vec(), size: 100 }).unwrap()
+    else {
+        panic!()
+    };
+    let id = String::from_utf8(id).unwrap();
+    let id = id.trim_start_matches(|c: char| !c.is_ascii_digit());
+    let lane = |req| c.hold().call(&req);
+    assert_eq!(lane(Request::Write { fh: writer, off: 0, len: 100_000, append: false }).unwrap(), Reply::Count(100_000));
+    for fh in [writer, flusher, reader] {
+        assert_eq!(c.call(&Request::Flush { fh }).unwrap(), Reply::Ok);
+    }
+    let out = Command::new("ceph").args(["tell", "mds.a", "client", "evict", &format!("id={id}")]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    assert!(c.call(&Request::Fsync { fh: writer, datasync: false }).is_err());
+    assert!(c.call(&Request::Flush { fh: flusher }).is_err(), "close() should fail");
+    assert_eq!(c.call(&Request::Flush { fh: reader }).unwrap(), Reply::Ok);
+}
+
+#[test]
+#[ignore = "needs a cluster"]
+fn requests_that_make_no_sense_are_refused() {
+    let b = Broker::start(ALICE, &[]);
+    let c = b.connect();
+    let top = c.dir(c.walk("alice"), "odd");
+    let file = c.put(top, "file", b"data");
+    let Reply::Entry { node: fifo, .. } =
+        c.call(&Request::Mknod { parent: top, name: b"fifo".to_vec(), mode: libc::S_IFIFO | 0o644 }).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(errno(c.open(top, libc::O_RDONLY)), libc::EISDIR);
+    assert_eq!(errno(c.open(fifo, libc::O_RDONLY)), libc::ENXIO);
+    for flags in [libc::O_ACCMODE, libc::O_ACCMODE | libc::O_TRUNC] {
+        assert_eq!(errno(c.open(file, flags)), libc::EINVAL);
+        let (name, flags) = (b"new".to_vec(), flags as u32);
+        assert_eq!(errno(c.call(&Request::Create { parent: top, name, mode: 0o644, flags })), libc::EINVAL);
+    }
+    let name = || b"x".to_vec();
+    for req in [
+        Request::Lookup { parent: file, name: name() },
+        Request::Mkdir { parent: file, name: name(), mode: 0o755 },
+        Request::Mknod { parent: file, name: name(), mode: libc::S_IFREG | 0o644 },
+        Request::Create { parent: file, name: name(), mode: 0o644, flags: libc::O_RDWR as u32 },
+        Request::Symlink { parent: file, name: name(), target: name() },
+        Request::Unlink { parent: file, name: name() },
+        Request::Rmdir { parent: file, name: name() },
+        Request::Rename { parent: top, name: b"fifo".to_vec(), newparent: file, newname: name() },
+        Request::Link { node: file, newparent: file, newname: name() },
+        Request::Opendir { node: file },
+    ] {
+        assert_eq!(errno(c.call(&req)), libc::ENOTDIR, "{req:?}");
+    }
+    assert_eq!(errno(c.call(&Request::Link { node: top, newparent: top, newname: name() })), libc::EPERM);
+
+    let set = SetAttr { valid: SET_SIZE, size: 5, ..Default::default() };
+    assert_eq!(errno(c.call(&Request::Setattr { node: top, set, fh: None })), libc::EISDIR);
+    assert_eq!(errno(c.call(&Request::Setattr { node: fifo, set, fh: None })), libc::EINVAL);
+
+    // Snapshots do not change.
+    let snaps = c.look(top, ".snap").unwrap().0;
+    let snap = c.dir(snaps, "s");
+    let old = c.look(snap, "file").unwrap().0;
+    let fh = c.open(old, libc::O_RDONLY).unwrap();
+    assert_eq!(c.get(fh, 0, 10), b"data");
+    assert_eq!(errno(c.call(&Request::Write { fh, off: 0, len: 4, append: false })), libc::EBADF);
+    assert_eq!(errno(c.call(&Request::Fallocate { fh, mode: 0, off: 0, len: 4 })), libc::EBADF);
+    assert_eq!(errno(c.open(old, libc::O_RDWR)), libc::EROFS);
+    let create = Request::Create { parent: snap, name: name(), mode: 0o644, flags: libc::O_RDWR as u32 };
+    assert_eq!(errno(c.call(&create)), libc::EROFS);
+    c.call(&Request::Release { fh }).unwrap();
+    c.call(&Request::Rmdir { parent: snaps, name: b"s".to_vec() }).unwrap();
+    c.call(&Request::Getattr { node: top }).unwrap();
+}
+
+#[test]
+#[ignore = "needs a cluster"]
+fn acls_and_setgid_follow_linux() {
+    let b = Broker::start(ALICE, &["--groups", PROJECT]);
+    let c = b.connect();
+    let other = c.walk("bob-open/acl-other");
+    assert_eq!(errno(c.open(other, libc::O_RDONLY)), libc::EACCES);
+    let ours = c.walk("bob-open/acl-alice");
+    let fh = c.open(ours, libc::O_RDONLY).unwrap();
+    assert_eq!(c.get(fh, 0, 100), b"for alice");
+    assert_eq!(errno(c.open(ours, libc::O_RDWR)), libc::EACCES);
+
+    let make = |c: &Client, name: &str| {
+        let parent = c.walk("drop");
+        let create =
+            Request::Create { parent, name: name.into(), mode: 0o2755, flags: libc::O_WRONLY as u32 };
+        let Reply::Created { attr: a, .. } = c.call(&create).unwrap() else { panic!() };
+        let mknod = Request::Mknod { parent, name: format!("{name}2").into(), mode: libc::S_IFREG | 0o2755 };
+        let Reply::Entry { attr: b, .. } = c.call(&mknod).unwrap() else { panic!() };
+        assert_eq!((a.gid, b.gid), (2000, 2000));
+        (a.mode & 0o7777, b.mode & 0o7777)
+    };
+    assert_eq!(make(&c, "member"), (0o2755, 0o2755));
+    let outsider = Broker::start(ALICE, &[]);
+    assert_eq!(make(&outsider.connect(), "outsider"), (0o755, 0o755));
+}
+
+#[test]
+#[ignore = "needs a cluster"]
+fn others_may_only_clear_setuid_and_setgid() {
+    let b = Broker::start(ALICE, &["--groups", PROJECT]);
+    let c = b.connect();
+    let chmod = |node, mode| {
+        let set = SetAttr { valid: SET_MODE, mode, ..Default::default() };
+        c.call(&Request::Setattr { node, set, fh: None })
+    };
+    // Bob's, but writable by the project.
+    let tool = c.walk("project/tool");
+    for mode in [0o777, 0o6777, 0o7775, 0o755] {
+        assert_eq!(errno(chmod(tool, mode)), libc::EPERM, "{mode:o}");
+    }
+    let Reply::Attr(a) = chmod(tool, 0o100775).unwrap() else { panic!() };
+    assert_eq!(a.mode, 0o100775);
+    assert_eq!(errno(chmod(tool, 0o4775)), libc::EPERM);
+    assert_eq!(errno(chmod(c.walk("bob-open/tool"), 0o755)), libc::EACCES);
+
+    // The umask is the guest's business.
+    let parent = c.walk("alice");
+    let made = c.call(&Request::Mkdir { parent, name: b"open".to_vec(), mode: 0o777 }).unwrap();
+    let Reply::Entry { attr, .. } = made else { panic!() };
+    assert_eq!(attr.mode & 0o7777, 0o777);
+}
+
+#[test]
+#[ignore = "needs a cluster"]
+fn limits_fail_before_anything_changes() {
+    let b = Broker::start(ALICE, &["--max-nodes", "6", "--max-handles", "4", "--max-dirs", "2"]);
+    let c = b.connect();
+    let top = c.dir(c.walk("alice"), "limits");
+    let opendir = || c.call(&Request::Opendir { node: top });
+    let Reply::Handle(first) = opendir().unwrap() else { panic!() };
+    opendir().unwrap();
+    assert_eq!(errno(opendir()), libc::ENFILE);
+    c.call(&Request::Release { fh: first }).unwrap();
+    opendir().unwrap();
+
+    // Root, alice and limits are remembered already, and two handles are open.
+    for name in ["a", "b", "c"] {
+        c.put(top, name, b"");
+    }
+    let name = || b"late".to_vec();
+    for req in [
+        Request::Create { parent: top, name: name(), mode: 0o644, flags: libc::O_RDWR as u32 },
+        Request::Mkdir { parent: top, name: name(), mode: 0o755 },
+        Request::Symlink { parent: top, name: name(), target: name() },
+        Request::Mknod { parent: top, name: name(), mode: libc::S_IFREG | 0o644 },
+    ] {
+        assert_eq!(errno(c.call(&req)), libc::ENFILE, "{req:?}");
+    }
+    assert_eq!(errno(c.look(top, "late")), libc::ENOENT);
+}
+
+#[test]
+#[ignore = "needs a cluster"]
+fn open_files_keep_their_rights_and_see_their_data() {
+    let b = Broker::start(ALICE, &[]);
+    let c = b.connect();
+    let home = c.walk("alice");
+    // As cp and tar do for read-only files.
+    let create = Request::Create { parent: home, name: b"ro".to_vec(), mode: 0o444, flags: libc::O_RDWR as u32 };
+    let Reply::Created { node, fh, .. } = c.call(&create).unwrap() else { panic!() };
+    let set = SetAttr { valid: SET_SIZE, size: 5000, ..Default::default() };
+    assert_eq!(errno(c.call(&Request::Setattr { node, set, fh: None })), libc::EACCES);
+    let reader = c.open(node, libc::O_RDONLY).unwrap();
+    assert_eq!(errno(c.call(&Request::Setattr { node, set, fh: Some(reader) })), libc::EACCES);
+    let elsewhere = c.open(c.put(home, "rw", b""), libc::O_RDWR).unwrap();
+    assert_eq!(errno(c.call(&Request::Setattr { node, set, fh: Some(elsewhere) })), libc::EACCES);
+    let Reply::Attr(a) = c.call(&Request::Setattr { node, set, fh: Some(fh) }).unwrap() else { panic!() };
+    assert_eq!(a.size, 5000);
+
+    // Mixing direct and buffered access.
+    let node = c.put(home, "direct", &[b'1'; 8192]);
+    let reader = c.open(node, libc::O_RDONLY).unwrap();
+    assert_eq!(c.get(reader, 0, 8192), [b'1'; 8192]);
+    let direct = c.open(node, libc::O_RDWR | libc::O_DIRECT).unwrap();
+    let mut lane = c.hold();
+    lane.shared().write_all_at(&[b'2'; 4096], 0).unwrap();
+    lane.call(&Request::Write { fh: direct, off: 0, len: 4096, append: false }).unwrap();
+    drop(lane);
+    assert_eq!(c.get(reader, 0, 4096), [b'2'; 4096]);
+}
+
+#[test]
+#[ignore = "needs a cluster"]
+fn stops_while_still_mounting() {
+    let dir = PathBuf::from(format!("/tmp/broker-test-{}-stop", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o755)).unwrap();
+    // An address kept for documentation, so nothing answers.
+    let conf = dir.with_extension("conf");
+    std::fs::write(&conf, "[global]\nmon_host = [v2:192.0.2.1:3300]\n").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cephfs-broker"))
+        .args(["--uid", "1001", "--gid", "1001", "--id", "admin", "--root", "/shared"])
+        .args(["--keyring", "/etc/ceph/ceph.client.admin.keyring", "--run-as-uid", RUN_AS, "--run-as-gid", RUN_AS])
+        .arg("--placeholder")
+        .arg(&dir)
+        .arg("--conf")
+        .arg(&conf)
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(child.try_wait().unwrap().is_none());
+    let start = Instant::now();
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    assert!(child.wait().unwrap().success());
+    assert!(start.elapsed() < Duration::from_secs(2));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&conf);
 }
 
 /// Cost of the protocol itself: everything here is served from the client cache.

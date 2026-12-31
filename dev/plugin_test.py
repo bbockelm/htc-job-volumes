@@ -1,5 +1,5 @@
 """Runs in the Enterprise Linux container of dev/plugin-test."""
-import os, socket, subprocess, sys, time
+import os, re, socket, stat, subprocess, sys, time
 
 CONF = "/etc/kata-cephfs.conf"
 STATE = "/run/kata-cephfs/volumes"
@@ -61,6 +61,8 @@ def test_lifecycle():
     for a in ("--uid=1001", "--gid=1001", "--groups=2000", "--root=/shared"):
         assert a in args, (a, args)
     assert uids[0] == run("id", "-u", "cephfs-broker"), uids
+    assert run("systemctl", "show", "-P", "MemoryMax", "cephfs-volume-v1.service") == str(4 << 30)
+    assert stat.S_IMODE(os.stat(STATE).st_mode) == 0o700
     assert ".cephfs-broker.sock" in run("docker", "exec", "c1", "ls", "-a", "/data")
     vm = router("v1")
     run("docker", "kill", "c1")
@@ -138,6 +140,50 @@ def test_plugin_restart_leaves_containers_alone():
     run("docker", "rm", "-f", "c1")
     wait("broker gone", lambda: gone("v3"))
     vm.close()
+
+
+class unreachable:
+    """Ceph's monitor does not answer inside the "with" block."""
+    def __enter__(self):
+        self.rule = ["OUTPUT", "-d", re.search(r"v2:([\d.]+):", open("/etc/ceph/ceph.conf").read())[1], "-j", "DROP"]
+        run("iptables", "-I", *self.rule)
+
+    def __exit__(self, *_):
+        run("iptables", "-D", *self.rule)
+
+
+def test_interrupted_mount_is_undone():
+    create("idle", "v7", "share=SHARED", "user=alice")
+    create("c1", "v6", "share=SHARED", "user=alice")
+    with unreachable():
+        start = subprocess.Popen(["docker", "start", "c1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wait("mounting", lambda: state("v6") == "activating")
+        run("systemctl", "restart", "cephfs-volume-plugin.service")
+        assert start.wait(60) != 0
+        run("docker", "volume", "ls")
+        wait("broker gone", lambda: gone("v6"))
+    assert os.path.exists(f"{STATE}/v7"), "a volume not yet mounted must stay"
+    run("docker", "rm", "-f", "c1", "idle")
+    run("docker", "volume", "rm", "-f", "v7")
+
+
+def test_unreachable_ceph_is_given_up_on():
+    dropin = "/run/systemd/system/cephfs-volume-plugin.service.d"
+    os.makedirs(dropin)
+    with open(dropin + "/t.conf", "w") as f:
+        f.write("[Service]\nExecStart=\nExecStart=/usr/libexec/cephfs-volume-plugin --mount-timeout=8\n")
+    run("systemctl", "daemon-reload")
+    run("systemctl", "restart", "cephfs-volume-plugin.service")
+    create("c1", "v8", "share=SHARED", "user=alice")
+    with unreachable():
+        start = time.time()
+        run("docker", "start", "c1", ok=False)
+        assert time.time() - start < 20, "gave up slowly"
+        wait("broker gone", lambda: gone("v8"), 5)
+    run("docker", "rm", "-f", "c1")
+    os.remove(dropin + "/t.conf")
+    run("systemctl", "daemon-reload")
+    run("systemctl", "restart", "cephfs-volume-plugin.service")
 
 
 def test_broker_leaves_with_its_vm():

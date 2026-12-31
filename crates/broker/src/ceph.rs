@@ -17,10 +17,13 @@ use std::ffi::{CStr, CString};
 use std::io::{Error, Result};
 use std::mem::MaybeUninit;
 use std::ptr;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 const NOFOLLOW: u32 = libc::AT_SYMLINK_NOFOLLOW as u32;
 const WANT: u32 = ffi::CEPH_STATX_BASIC_STATS;
+/// CEPH_NOSNAP, the snapshot id of everything outside snapshots.
+const NO_SNAPSHOT: u64 = -2i64 as u64;
 
 fn check(ret: i64) -> Result<i64> {
     if ret < 0 {
@@ -76,13 +79,20 @@ impl Setup {
             return Err(Error::from_raw_os_error(libc::ENOMEM));
         }
         let root = c(root)?;
+        // The guest applies the umask.
+        unsafe { ffi::ceph_umask(self.0, 0) };
         if let Err(e) = check(unsafe { ffi::ceph_mount(self.0, root.as_ptr()) } as i64) {
             unsafe { ffi::ceph_userperm_destroy(perm) };
             return Err(e);
         }
         let cm = self.0;
         std::mem::forget(self);
-        Ok(Arc::new(Mount { cm, perm, _groups: groups }))
+        let root = unsafe { ffi::ceph_userperm_new(0, 0, 0, ptr::null_mut()) };
+        let mount = Arc::new(Mount { cm, perm, root, _groups: groups });
+        if root.is_null() {
+            return Err(Error::from_raw_os_error(libc::ENOMEM));
+        }
+        Ok(mount)
     }
 }
 
@@ -95,6 +105,8 @@ impl Drop for Setup {
 pub struct Mount {
     cm: *mut ffi::ceph_mount_info,
     perm: *mut ffi::UserPerm,
+    /// Only for what an open file already entitles the job to.
+    root: *mut ffi::UserPerm,
     /// Points into this; never changed.
     _groups: Box<[u32]>,
 }
@@ -112,6 +124,9 @@ impl Drop for Mount {
         unsafe {
             ffi::ceph_release(self.cm);
             ffi::ceph_userperm_destroy(self.perm);
+            if !self.root.is_null() {
+                ffi::ceph_userperm_destroy(self.root);
+            }
         }
     }
 }
@@ -120,6 +135,9 @@ impl Drop for Mount {
 pub struct Inode {
     m: Arc<Mount>,
     p: *mut ffi::Inode,
+    /// File type bits of the mode.
+    kind: u32,
+    snapshot: bool,
 }
 unsafe impl Send for Inode {}
 unsafe impl Sync for Inode {}
@@ -133,13 +151,31 @@ impl Drop for Inode {
 pub struct File {
     m: Arc<Mount>,
     p: *mut ffi::Fh,
+    /// Kept alive by `p`.
+    inode: *mut ffi::Inode,
+    writable: bool,
+    /// When a write fails after it was accepted, libcephfs notes the error on
+    /// every handle of the file, and gives it out only when one is closed. This
+    /// second handle, good for nothing else, is there to be closed. Can be null.
+    watch: Mutex<*mut ffi::Fh>,
+    /// Last such error given to the job.
+    reported: AtomicI32,
 }
 unsafe impl Send for File {}
 unsafe impl Sync for File {}
 
 impl Drop for File {
     fn drop(&mut self) {
-        unsafe { ffi::ceph_ll_close(self.m.cm, self.p) };
+        let watch = *self.watch.get_mut().unwrap();
+        let ret = unsafe {
+            if !watch.is_null() {
+                ffi::ceph_ll_close(self.m.cm, watch);
+            }
+            ffi::ceph_ll_close(self.m.cm, self.p)
+        };
+        if ret < 0 && self.writable && ret != -self.reported.load(Ordering::Relaxed) {
+            eprintln!("cephfs-broker: data was lost after the job closed a file: {}", Error::from_raw_os_error(-ret));
+        }
     }
 }
 
@@ -147,6 +183,8 @@ struct Cursor {
     p: *mut ffi::ceph_dir_result,
     /// Offset the next entry will be read from; `None` forces a seek.
     pos: Option<u64>,
+    /// Entry at that offset which did not fit in the last reply.
+    held: Option<Dirent>,
 }
 unsafe impl Send for Cursor {}
 
@@ -210,7 +248,12 @@ impl Mount {
         // Safe: zeroed is a valid value and libcephfs filled it in.
         let stx = unsafe { stx.assume_init() };
         Ok(Found {
-            inode: Inode { m: self.clone(), p },
+            inode: Inode {
+                m: self.clone(),
+                p,
+                kind: stx.stx_mode as u32 & libc::S_IFMT,
+                snapshot: stx.stx_dev as u64 != NO_SNAPSHOT,
+            },
             attr: attr(&stx),
             vino: (stx.stx_ino, stx.stx_dev as u64),
         })
@@ -219,7 +262,7 @@ impl Mount {
     pub fn root(self: &Arc<Self>) -> Result<Inode> {
         let mut p = ptr::null_mut();
         check(unsafe { ffi::ceph_ll_lookup_root(self.cm, &mut p) } as i64)?;
-        Ok(Inode { m: self.clone(), p })
+        Ok(Inode { m: self.clone(), p, kind: libc::S_IFDIR, snapshot: false })
     }
 
     pub fn sync(&self) -> Result<()> {
@@ -228,6 +271,18 @@ impl Mount {
 }
 
 impl Inode {
+    pub fn kind(&self) -> u32 {
+        self.kind
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.kind == libc::S_IFDIR
+    }
+
+    pub fn in_snapshot(&self) -> bool {
+        self.snapshot
+    }
+
     pub fn getattr(&self) -> Result<(Attr, Vino)> {
         let mut stx = MaybeUninit::<ffi::ceph_statx>::zeroed();
         let ret = unsafe {
@@ -241,7 +296,8 @@ impl Inode {
     pub fn setattr(&self, set: &SetAttr) -> Result<()> {
         // Safe: all-zero is a valid ceph_statx.
         let mut stx: ffi::ceph_statx = unsafe { MaybeUninit::zeroed().assume_init() };
-        stx.stx_mode = (set.mode & 0o7777) as u16;
+        // libcephfs compares this with the whole present mode, type included.
+        stx.stx_mode = (self.kind | set.mode & 0o7777) as u16;
         stx.stx_uid = set.uid;
         stx.stx_gid = set.gid;
         stx.stx_size = set.size;
@@ -268,6 +324,18 @@ impl Inode {
         check(ret as i64).map(drop)
     }
 
+    /// Change the size through a file opened for writing, whatever the mode of
+    /// the file is by now.
+    pub fn truncate(&self, file: &File, size: u64) -> Result<()> {
+        if !file.writable || file.inode != self.p {
+            return Err(Error::from_raw_os_error(libc::EACCES));
+        }
+        let mut stx: ffi::ceph_statx = unsafe { MaybeUninit::zeroed().assume_init() };
+        stx.stx_size = size;
+        let mask = ffi::CEPH_SETATTR_SIZE as i32;
+        check(unsafe { ffi::ceph_ll_setattr(self.m.cm, self.p, &mut stx, mask, self.m.root) } as i64).map(drop)
+    }
+
     pub fn lookup(&self, name: &CStr) -> Result<Found> {
         self.m.found(|out, stx| unsafe {
             ffi::ceph_ll_lookup(self.m.cm, self.p, name.as_ptr(), out, stx, WANT, NOFOLLOW, self.m.perm)
@@ -290,6 +358,7 @@ impl Inode {
         })
     }
 
+    /// A device gets the number 0:0.
     pub fn mknod(&self, name: &CStr, mode: u32) -> Result<Found> {
         self.m.found(|out, stx| unsafe {
             let (cm, perm) = (self.m.cm, self.m.perm);
@@ -327,7 +396,7 @@ impl Inode {
     pub fn open(&self, flags: i32) -> Result<File> {
         let mut p = ptr::null_mut();
         check(unsafe { ffi::ceph_ll_open(self.m.cm, self.p, flags, &mut p, self.m.perm) } as i64)?;
-        Ok(File { m: self.m.clone(), p })
+        File::new(&self.m, p, self.p, flags)
     }
 
     pub fn create(&self, name: &CStr, mode: u32, flags: i32) -> Result<(Found, File)> {
@@ -337,13 +406,14 @@ impl Inode {
             let mode = mode as _;
             ffi::ceph_ll_create(cm, self.p, name.as_ptr(), mode, flags, out, &mut fh, stx, WANT, NOFOLLOW, perm)
         })?;
-        Ok((found, File { m: self.m.clone(), p: fh }))
+        let file = File::new(&self.m, fh, found.inode.p, flags)?;
+        Ok((found, file))
     }
 
     pub fn opendir(&self) -> Result<Dir> {
         let mut p = ptr::null_mut();
         check(unsafe { ffi::ceph_ll_opendir(self.m.cm, self.p, &mut p, self.m.perm) } as i64)?;
-        Ok(Dir { m: self.m.clone(), cur: Mutex::new(Cursor { p, pos: Some(0) }) })
+        Ok(Dir { m: self.m.clone(), cur: Mutex::new(Cursor { p, pos: Some(0), held: None }) })
     }
 
     pub fn statfs(&self) -> Result<Statfs> {
@@ -397,6 +467,58 @@ impl Inode {
 }
 
 impl File {
+    fn new(m: &Arc<Mount>, p: *mut ffi::Fh, inode: *mut ffi::Inode, flags: i32) -> Result<File> {
+        let writable = flags & libc::O_ACCMODE != libc::O_RDONLY;
+        let file = File {
+            m: m.clone(),
+            p,
+            inode,
+            writable,
+            watch: Mutex::new(ptr::null_mut()),
+            reported: AtomicI32::new(0),
+        };
+        if writable {
+            *file.watch.lock().unwrap() = file.watcher();
+        }
+        Ok(file)
+    }
+
+    pub fn writable(&self) -> bool {
+        self.writable
+    }
+
+    /// A second handle on the file, or null if there is no way to get one.
+    fn watcher(&self) -> *mut ffi::Fh {
+        // With O_DIRECTORY, libcephfs only pins the inode and asks the MDS for
+        // nothing, but it has to know a path to the file. A deleted file has
+        // none, and needs a real open. The mode may not allow the job that.
+        for (flags, perm) in [(libc::O_DIRECTORY, self.m.perm), (libc::O_RDONLY, self.m.root)] {
+            let mut p = ptr::null_mut();
+            if unsafe { ffi::ceph_ll_open(self.m.cm, self.inode, flags, &mut p, perm) } == 0 {
+                return p;
+            }
+        }
+        ptr::null_mut()
+    }
+
+    /// The error, if any, of writes that were accepted since the last call.
+    pub fn take_error(&self) -> Result<()> {
+        if !self.writable {
+            return Ok(());
+        }
+        let mut watch = self.watch.lock().unwrap();
+        // The new handle first, so that no error falls in between.
+        let old = std::mem::replace(&mut *watch, self.watcher());
+        if old.is_null() {
+            return Ok(());
+        }
+        check(unsafe { ffi::ceph_ll_close(self.m.cm, old) } as i64).map(drop).inspect_err(|e| self.note(e))
+    }
+
+    fn note(&self, e: &Error) {
+        self.reported.store(e.raw_os_error().unwrap_or(0), Ordering::Relaxed);
+    }
+
     /// # Safety
     /// `buf` must be valid for `len` bytes of writes.
     pub unsafe fn read(&self, off: i64, buf: *mut u8, len: usize) -> Result<u64> {
@@ -405,12 +527,17 @@ impl File {
 
     /// # Safety
     /// `buf` must be valid for `len` bytes of reads.
+    ///
+    /// An `off` of -1 writes to the end of a file opened with O_APPEND.
     pub unsafe fn write(&self, off: i64, buf: *const u8, len: usize) -> Result<u64> {
         check(ffi::ceph_ll_write(self.m.cm, self.p, off, len as u64, buf.cast()) as i64).map(|n| n as u64)
     }
 
     pub fn fsync(&self, datasync: bool) -> Result<()> {
-        check(unsafe { ffi::ceph_ll_fsync(self.m.cm, self.p, datasync as i32) } as i64).map(drop)
+        let now = check(unsafe { ffi::ceph_ll_fsync(self.m.cm, self.p, datasync as i32) } as i64);
+        // That covers only what was still waiting to be written.
+        let before = self.take_error();
+        now.map(drop).inspect_err(|e| self.note(e)).and(before)
     }
 
     pub fn fallocate(&self, mode: i32, off: i64, len: i64) -> Result<()> {
@@ -426,33 +553,43 @@ impl Dir {
     /// Entries from `off` on, up to `max` bytes of FUSE dirents.
     pub fn read(&self, off: u64, max: u32) -> Result<Vec<Dirent>> {
         let mut cur = self.cur.lock().unwrap();
-        if cur.pos != Some(off) {
+        let mut held = cur.held.take();
+        if cur.pos.take() != Some(off) {
+            held = None;
             unsafe { ffi::ceph_seekdir(self.m.cm, cur.p, off as i64) };
         }
-        cur.pos = None;
         let (mut out, mut used, mut next) = (Vec::new(), 0, off);
         loop {
-            let mut de = MaybeUninit::<ffi::dirent>::zeroed();
-            let got = check(unsafe { ffi::ceph_readdir_r(self.m.cm, cur.p, de.as_mut_ptr()) } as i64);
-            match got {
-                Ok(0) => {
-                    cur.pos = Some(next);
-                    break;
-                }
-                Ok(_) => {}
-                Err(e) if out.is_empty() => return Err(e),
-                Err(_) => break,
-            }
-            let de = unsafe { de.assume_init() };
-            let name = unsafe { CStr::from_ptr(de.d_name.as_ptr()) }.to_bytes().to_vec();
-            used += dirent_size(name.len());
+            let entry = match held.take() {
+                Some(entry) => Some(entry),
+                None => match self.next(cur.p) {
+                    Err(e) if out.is_empty() => return Err(e),
+                    // The next read starts here, and gets the error.
+                    Err(_) => return Ok(out),
+                    Ok(entry) => entry,
+                },
+            };
+            let Some(entry) = entry else { break };
+            used += dirent_size(entry.name.len());
             if used > max {
-                // This entry is dropped, so the next read has to seek.
+                // Going back for it would make libcephfs ask the MDS again.
+                cur.held = Some(entry);
                 break;
             }
-            next = de.d_off as u64;
-            out.push(Dirent { ino: de.d_ino, off: next, kind: de.d_type as u32, name });
+            next = entry.off;
+            out.push(entry);
         }
+        cur.pos = Some(next);
         Ok(out)
+    }
+
+    fn next(&self, p: *mut ffi::ceph_dir_result) -> Result<Option<Dirent>> {
+        let mut de = MaybeUninit::<ffi::dirent>::zeroed();
+        if check(unsafe { ffi::ceph_readdir_r(self.m.cm, p, de.as_mut_ptr()) } as i64)? == 0 {
+            return Ok(None);
+        }
+        let de = unsafe { de.assume_init() };
+        let name = unsafe { CStr::from_ptr(de.d_name.as_ptr()) }.to_bytes().to_vec();
+        Ok(Some(Dirent { ino: de.d_ino, off: de.d_off as u64, kind: de.d_type as u32, name }))
     }
 }

@@ -30,14 +30,25 @@ enum Handle {
 pub struct Limits {
     pub nodes: usize,
     pub handles: usize,
+    /// Directory handles, which also count as handles, hold a listing each.
+    pub dirs: usize,
+}
+
+#[derive(Default)]
+struct Handles {
+    by_id: HashMap<u64, Handle>,
+    dirs: usize,
 }
 
 pub struct Broker {
     mount: Arc<Mount>,
     nodes: Mutex<Nodes>,
-    handles: RwLock<HashMap<u64, Handle>>,
+    handles: RwLock<Handles>,
     next: AtomicU64,
     read_only: bool,
+    uid: u32,
+    /// Every group the job is in.
+    groups: Vec<u32>,
     limits: Limits,
 }
 
@@ -76,22 +87,33 @@ fn xattr_name(name: Vec<u8>) -> Result<CString> {
     CString::new(name).or_else(|_| err(libc::EINVAL))
 }
 
+/// O_DIRECT is left out: libcephfs would write around its own cache and then
+/// go on serving the old data from it.
 const OPEN_FLAGS: i32 = libc::O_ACCMODE
     | libc::O_TRUNC
     | libc::O_APPEND
-    | libc::O_DIRECT
     | libc::O_SYNC
     | libc::O_DSYNC
     | libc::O_NOFOLLOW;
 
+fn open_flags(flags: u32) -> Result<i32> {
+    let flags = flags as i32 & OPEN_FLAGS;
+    match flags & libc::O_ACCMODE {
+        libc::O_RDONLY | libc::O_WRONLY | libc::O_RDWR => Ok(flags),
+        _ => err(libc::EINVAL),
+    }
+}
+
 impl Broker {
-    pub fn new(mount: Arc<Mount>, read_only: bool, limits: Limits) -> Result<Self> {
+    pub fn new(mount: Arc<Mount>, read_only: bool, uid: u32, groups: Vec<u32>, limits: Limits) -> Result<Self> {
         let broker = Broker {
             mount,
             nodes: Mutex::default(),
             handles: RwLock::default(),
             next: AtomicU64::new(ROOT_NODE + 1),
             read_only,
+            uid,
+            groups,
             limits,
         };
         broker.reset()?;
@@ -118,6 +140,52 @@ impl Broker {
         }
     }
 
+    /// A node that names can be looked up in.
+    fn parent(&self, id: u64) -> Result<Arc<Inode>> {
+        let node = self.node(id)?;
+        if node.is_dir() {
+            Ok(node)
+        } else {
+            err(libc::ENOTDIR)
+        }
+    }
+
+    /// A directory about to get a new entry, once there is room to remember it.
+    fn growing(&self, id: u64) -> Result<Arc<Inode>> {
+        if self.nodes.lock().unwrap().by_id.len() >= self.limits.nodes {
+            return err(libc::ENFILE);
+        }
+        self.parent(id)
+    }
+
+    /// Mode for a new file. As on a local filesystem, a user cannot make a
+    /// setgid program for a group they are not in.
+    fn file_mode(&self, parent: &Inode, mode: u32) -> Result<u32> {
+        let setgid = libc::S_ISGID | libc::S_IXGRP;
+        if mode & setgid == setgid {
+            let dir = parent.getattr()?.0;
+            if dir.mode & libc::S_ISGID != 0 && !self.groups.contains(&dir.gid) {
+                return Ok(mode & !libc::S_ISGID);
+            }
+        }
+        Ok(mode)
+    }
+
+    /// Whether a mode can be set. Before a write to another user's setuid or
+    /// setgid file, the guest clears those bits; nothing else is allowed there.
+    fn check_mode(&self, node: &Inode, mode: u32) -> Result<()> {
+        let now = node.getattr()?.0;
+        if now.uid == self.uid {
+            return Ok(());
+        }
+        let special = libc::S_ISUID | libc::S_ISGID;
+        let changed = (now.mode ^ mode) & 0o7777;
+        if node.kind() != libc::S_IFREG || changed & !special != 0 || changed & mode != 0 {
+            return err(libc::EPERM);
+        }
+        node.open(libc::O_WRONLY).map(drop)
+    }
+
     /// Issue or reuse the id for an inode and count one lookup.
     fn remember(&self, found: Found) -> Result<(u64, Attr)> {
         let mut nodes = self.nodes.lock().unwrap();
@@ -128,7 +196,8 @@ impl Broker {
             drop(nodes);
             return Ok((id, found.attr));
         }
-        if nodes.by_id.len() >= self.limits.nodes {
+        // Requests that ran at the same time may each have found the last place.
+        if nodes.by_id.len() >= self.limits.nodes + MAX_LANES {
             drop(nodes);
             return err(libc::ENFILE);
         }
@@ -165,26 +234,63 @@ impl Broker {
 
     fn add(&self, handle: Handle) -> Result<u64> {
         let mut handles = self.handles.write().unwrap();
-        if handles.len() >= self.limits.handles {
+        let dir = matches!(handle, Handle::Dir(_));
+        if handles.by_id.len() >= self.limits.handles + MAX_LANES || dir && handles.dirs >= self.limits.dirs {
             drop(handles);
             return err(libc::ENFILE);
         }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        handles.insert(id, handle);
+        handles.by_id.insert(id, handle);
+        handles.dirs += dir as usize;
         Ok(id)
     }
 
+    fn room_for_handle(&self) -> Result<()> {
+        if self.handles.read().unwrap().by_id.len() >= self.limits.handles {
+            return err(libc::ENFILE);
+        }
+        Ok(())
+    }
+
+    /// Forget everything, which closes every file.
+    pub fn close_all(&self) -> Arc<Mount> {
+        *self.handles.write().unwrap() = Handles::default();
+        *self.nodes.lock().unwrap() = Nodes::default();
+        self.mount.clone()
+    }
+
+    fn close(&self, id: u64) {
+        let mut handles = self.handles.write().unwrap();
+        let handle = handles.by_id.remove(&id);
+        if matches!(handle, Some(Handle::Dir(_))) {
+            handles.dirs -= 1;
+        }
+        // Closing can take a while; do it unlocked.
+        drop(handles);
+        drop(handle);
+    }
+
     fn file(&self, id: u64) -> Result<Arc<File>> {
-        match self.handles.read().unwrap().get(&id) {
+        match self.handles.read().unwrap().by_id.get(&id) {
             Some(Handle::File(f)) => Ok(f.clone()),
             _ => err(libc::EBADF),
         }
     }
 
     fn dir(&self, id: u64) -> Result<Arc<Dir>> {
-        match self.handles.read().unwrap().get(&id) {
+        match self.handles.read().unwrap().by_id.get(&id) {
             Some(Handle::Dir(d)) => Ok(d.clone()),
             _ => err(libc::EBADF),
+        }
+    }
+
+    /// A file opened for writing.
+    fn writable(&self, id: u64) -> Result<Arc<File>> {
+        let file = self.file(id)?;
+        if file.writable() {
+            Ok(file)
+        } else {
+            err(libc::EBADF)
         }
     }
 
@@ -199,7 +305,7 @@ impl Broker {
                 flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0
             }
             Reset | Lookup { .. } | Forget { .. } | Getattr { .. } | Readlink { .. } | Read { .. }
-            | Fsync { .. } | Lseek { .. } | Release { .. } | Opendir { .. } | Readdir { .. }
+            | Flush { .. } | Fsync { .. } | Lseek { .. } | Release { .. } | Opendir { .. } | Readdir { .. }
             | Statfs { .. } | Getxattr { .. } | Listxattr { .. } | Syncfs => false,
         }
     }
@@ -219,14 +325,28 @@ impl Broker {
         match req {
             R::Reset => self.reset()?,
             R::Lookup { parent, name } => {
-                return self.entry(self.node(parent)?.lookup(&component(name)?)?);
+                return self.entry(self.parent(parent)?.lookup(&component(name)?)?);
             }
             R::Forget { nodes } => self.forget(nodes),
             R::Getattr { node } => return Ok(Reply::Attr(self.node(node)?.getattr()?.0)),
-            R::Setattr { node, set } => {
+            R::Setattr { node, set, fh } => {
                 offset(set.size)?;
                 let node = self.node(node)?;
-                node.setattr(&set)?;
+                if set.valid & SET_SIZE != 0 && node.kind() != libc::S_IFREG {
+                    return err(if node.is_dir() { libc::EISDIR } else { libc::EINVAL });
+                }
+                if set.valid & SET_MODE != 0 {
+                    self.check_mode(&node, set.mode)?;
+                }
+                let truncate = set.valid & SET_SIZE != 0
+                    && set.valid & !(SET_SIZE | SET_MTIME | SET_MTIME_NOW | SET_CTIME) == 0;
+                node.setattr(&set).or_else(|e| match fh {
+                    // POSIX asks only that the file was opened for writing.
+                    Some(fh) if truncate && e.raw_os_error() == Some(libc::EACCES) => {
+                        node.truncate(&*self.file(fh)?, set.size)
+                    }
+                    _ => Err(e),
+                })?;
                 return Ok(Reply::Attr(node.getattr()?.0));
             }
             R::Readlink { node } => return Ok(Reply::Bytes(self.node(node)?.readlink()?)),
@@ -235,41 +355,65 @@ impl Broker {
                     return err(libc::ENAMETOOLONG);
                 }
                 let target = CString::new(target).or_else(|_| err(libc::EINVAL))?;
-                return self.entry(self.node(parent)?.symlink(&component(name)?, &target)?);
+                return self.entry(self.growing(parent)?.symlink(&component(name)?, &target)?);
             }
             R::Mknod { parent, name, mode } => {
-                // No device nodes.
-                if !matches!(mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFIFO | libc::S_IFSOCK) {
+                // No block devices. Character device 0:0 marks a deleted file in
+                // an overlay, and is the only one that gets this far.
+                if !matches!(mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFIFO | libc::S_IFSOCK | libc::S_IFCHR) {
                     return err(libc::EPERM);
                 }
-                return self.entry(self.node(parent)?.mknod(&component(name)?, mode)?);
+                let parent = self.growing(parent)?;
+                let mode = self.file_mode(&parent, mode)?;
+                return self.entry(parent.mknod(&component(name)?, mode)?);
             }
             R::Mkdir { parent, name, mode } => {
-                return self.entry(self.node(parent)?.mkdir(&component(name)?, mode & 0o7777)?);
+                return self.entry(self.growing(parent)?.mkdir(&component(name)?, mode & 0o7777)?);
             }
-            R::Unlink { parent, name } => self.node(parent)?.unlink(&component(name)?)?,
-            R::Rmdir { parent, name } => self.node(parent)?.rmdir(&component(name)?)?,
+            R::Unlink { parent, name } => self.parent(parent)?.unlink(&component(name)?)?,
+            R::Rmdir { parent, name } => self.parent(parent)?.rmdir(&component(name)?)?,
             R::Rename { parent, name, newparent, newname } => {
-                let to = self.node(newparent)?;
-                self.node(parent)?.rename(&component(name)?, &to, &component(newname)?)?;
+                let to = self.parent(newparent)?;
+                self.parent(parent)?.rename(&component(name)?, &to, &component(newname)?)?;
             }
             R::Link { node, newparent, newname } => {
-                let (parent, name) = (self.node(newparent)?, component(newname)?);
-                self.node(node)?.link(&parent, &name)?;
+                let (parent, name) = (self.parent(newparent)?, component(newname)?);
+                let node = self.node(node)?;
+                if node.is_dir() {
+                    return err(libc::EPERM);
+                }
+                node.link(&parent, &name)?;
                 return self.entry(parent.lookup(&name)?);
             }
             R::Open { node, flags } => {
-                let file = self.node(node)?.open(flags as i32 & OPEN_FLAGS)?;
+                let (node, flags) = (self.node(node)?, open_flags(flags)?);
+                match node.kind() {
+                    libc::S_IFREG => {}
+                    libc::S_IFDIR => return err(libc::EISDIR),
+                    libc::S_IFLNK => return err(libc::ELOOP),
+                    _ => return err(libc::ENXIO),
+                }
+                self.room_for_handle()?;
+                let file = node.open(flags)?;
                 return Ok(Reply::Handle(self.add(Handle::File(Arc::new(file)))?));
             }
             R::Create { parent, name, mode, flags } => {
-                let flags = flags as i32 & (OPEN_FLAGS | libc::O_EXCL) | libc::O_CREAT;
-                let (found, file) = self.node(parent)?.create(&component(name)?, mode & 0o7777, flags)?;
+                let flags = open_flags(flags)? | flags as i32 & libc::O_EXCL | libc::O_CREAT;
+                self.room_for_handle()?;
+                let parent = self.growing(parent)?;
+                if parent.in_snapshot() {
+                    return err(libc::EROFS);
+                }
+                let mode = self.file_mode(&parent, mode & 0o7777)?;
+                let (found, file) = parent.create(&component(name)?, mode, flags)?;
+                if found.inode.kind() != libc::S_IFREG {
+                    return err(if found.inode.is_dir() { libc::EISDIR } else { libc::ENXIO });
+                }
                 let fh = self.add(Handle::File(Arc::new(file)))?;
                 match self.remember(found) {
                     Ok((node, attr)) => return Ok(Reply::Created { node, attr, fh }),
                     Err(e) => {
-                        self.handles.write().unwrap().remove(&fh);
+                        self.close(fh);
                         return Err(e);
                     }
                 }
@@ -290,8 +434,9 @@ impl Broker {
                 };
                 return Ok(Reply::Count(n as u64));
             }
-            R::Write { fh, off, len } => {
-                let (file, off, len) = (self.file(fh)?, offset(off)?, len as usize);
+            R::Write { fh, off, len, append } => {
+                let (file, off, len) = (self.writable(fh)?, offset(off)?, len as usize);
+                let off = if append { -1 } else { off };
                 if len > LANE_BUF {
                     return err(libc::EINVAL);
                 }
@@ -299,9 +444,10 @@ impl Broker {
                 // are copied, which only garbles what it asked to write.
                 return Ok(Reply::Count(unsafe { file.write(off, buf.0, len)? }));
             }
+            R::Flush { fh } => self.file(fh)?.take_error()?,
             R::Fsync { fh, datasync } => self.file(fh)?.fsync(datasync)?,
             R::Fallocate { fh, mode, off, len } => {
-                self.file(fh)?.fallocate(mode as i32, offset(off)?, offset(len)?)?;
+                self.writable(fh)?.fallocate(mode as i32, offset(off)?, offset(len)?)?;
             }
             R::Lseek { fh, off, whence } => {
                 if !matches!(whence as i32, libc::SEEK_DATA | libc::SEEK_HOLE) {
@@ -309,12 +455,9 @@ impl Broker {
                 }
                 return Ok(Reply::Count(self.file(fh)?.lseek(offset(off)?, whence as i32)?));
             }
-            R::Release { fh } => {
-                let handle = self.handles.write().unwrap().remove(&fh);
-                drop(handle);
-            }
+            R::Release { fh } => self.close(fh),
             R::Opendir { node } => {
-                let dir = self.node(node)?.opendir()?;
+                let dir = self.parent(node)?.opendir()?;
                 return Ok(Reply::Handle(self.add(Handle::Dir(Arc::new(dir)))?));
             }
             R::Readdir { fh, off, max } => {

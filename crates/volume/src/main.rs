@@ -40,6 +40,9 @@ struct Opt {
     /// Seconds to wait for Ceph; Docker itself gives up after 120
     #[arg(long, default_value_t = 90)]
     mount_timeout: u32,
+    /// Most memory one broker may use, as systemd's MemoryMax
+    #[arg(long, default_value = "4G")]
+    memory_max: String,
 }
 
 #[derive(Deserialize, Default)]

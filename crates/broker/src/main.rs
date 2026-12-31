@@ -20,6 +20,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{mem, process, ptr, thread};
 
+/// Seconds to wait for an unmount with nothing left to write.
+const UNMOUNT_TIMEOUT: u64 = 20;
+
 type Fallible<T> = Result<T, String>;
 
 #[derive(Parser)]
@@ -85,6 +88,12 @@ struct Opt {
     max_nodes: usize,
     #[arg(long, default_value_t = 65_536)]
     max_handles: usize,
+    /// Directories open at once; each holds part of its listing in memory
+    #[arg(long, default_value_t = 1024)]
+    max_dirs: usize,
+    /// Seconds to spend on writing back data and unmounting before giving up
+    #[arg(long, default_value_t = 300)]
+    stop_timeout: u64,
 }
 
 fn read_key(path: &Path, id: &str) -> Fallible<String> {
@@ -209,6 +218,23 @@ fn signals() -> io::Result<OwnedFd> {
     }
 }
 
+/// Until the returned function is called, exit at once when told to stop: a
+/// mount that waits for an unreachable cluster has nothing to clean up.
+fn exit_on_signal(signals: &OwnedFd) -> io::Result<impl FnOnce()> {
+    let signals = signals.try_clone()?;
+    let (ours, theirs) = sock::pair()?;
+    let thread = thread::spawn(move || {
+        if !matches!(wait(&theirs, &signals, None), Ok(true)) {
+            eprintln!("cephfs-broker: told to stop before CephFS was mounted");
+            unsafe { libc::_exit(0) };
+        }
+    });
+    Ok(move || {
+        drop(ours);
+        let _ = thread.join();
+    })
+}
+
 /// Memory shared with the router. Sealed, so the router cannot shrink it and
 /// make our accesses fault.
 fn shared(len: usize) -> io::Result<(OwnedFd, *mut u8)> {
@@ -294,6 +320,7 @@ fn run(opt: Opt) -> Fallible<()> {
         ("key", key.as_str()),
         ("client_permissions", "true"),
         ("fuse_default_permissions", "false"),
+        ("client_acl_type", "posix_acl"),
         ("admin_socket", ""),
         ("log_file", ""),
         ("log_to_stderr", "true"),
@@ -301,13 +328,17 @@ fn run(opt: Opt) -> Fallible<()> {
         setup.set(k, v).map_err(ceph(k))?;
     }
     drop(key);
+    let mounted = exit_on_signal(&signals).map_err(|e| format!("cannot watch for signals: {e}"))?;
     let mount = setup
         .mount(opt.fs.as_deref(), &opt.root, opt.uid, opt.gid, &opt.groups)
         .map_err(ceph("cannot mount CephFS"))?;
-    let limits = serve::Limits { nodes: opt.max_nodes, handles: opt.max_handles };
+    let limits = serve::Limits { nodes: opt.max_nodes, handles: opt.max_handles, dirs: opt.max_dirs };
+    let mut groups = opt.groups.clone();
+    groups.push(opt.gid);
     let broker = Arc::new(
-        serve::Broker::new(mount, opt.read_only, limits).map_err(ceph("cannot open the root directory"))?,
+        serve::Broker::new(mount, opt.read_only, opt.uid, groups, limits).map_err(ceph("cannot open the root directory"))?,
     );
+    mounted();
 
     let io = |e: Error| e.to_string();
     if unsafe { libc::listen(listener.as_raw_fd(), 1) } < 0 {
@@ -363,15 +394,32 @@ fn run(opt: Opt) -> Fallible<()> {
 
     // The router never writes here, so any event means it has gone.
     wait(&control, &signals, None).map_err(io)?;
+    // systemd is told not to kill us, so nothing else ends a stop that hangs.
+    exit_after(opt.stop_timeout, "gave up on writing data back to Ceph", 1);
     for sock in &ours {
         unsafe { libc::shutdown(sock.as_raw_fd(), libc::SHUT_RDWR) };
     }
     for t in threads {
         let _ = t.join();
     }
-    // Closes files, flushes and unmounts.
+    // Closes files and writes everything back. After that only goodbyes are
+    // left, which libcephfs can wait for without end.
+    let mount = broker.close_all();
     drop(broker);
+    if let Err(e) = mount.sync() {
+        eprintln!("cephfs-broker: cannot write data back: {e}");
+    }
+    exit_after(UNMOUNT_TIMEOUT, "all data is written, but CephFS did not unmount", 0);
+    drop(mount);
     Ok(())
+}
+
+fn exit_after(seconds: u64, why: &'static str, status: i32) {
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(seconds));
+        eprintln!("cephfs-broker: {why}");
+        unsafe { libc::_exit(status) };
+    });
 }
 
 /// Tell systemd, if it started us.

@@ -60,7 +60,7 @@ docker run --runtime io.containerd.kata.v2 --mount \
 
 Always include `volume-nocopy`, and use a new volume name for each container: a volume serves one container and disappears when that container stops or fails to start. Under an ordinary runtime the volume appears empty except for the broker's socket.
 
-Each broker is a systemd unit, `cephfs-volume-NAME.service`, with its messages in the journal. Restarting the plugin does not affect running containers.
+Each broker is a systemd unit, `cephfs-volume-NAME.service`, with its messages in the journal. It may use 4 GB of memory; to change that, add `--memory-max` to the plugin's command line. Restarting the plugin does not affect running containers.
 
 ## Use with HTCondor
 
@@ -93,7 +93,9 @@ Once it prints `READY`, bind-mount the placeholder into one container. The broke
 
 ## Security
 
-A guest that takes over `virtiofsd-ceph` gets what the job already had: its own directory, as its own user. It gets no key and no network.
+Root in the guest can do no more in CephFS than the job's user can, because the broker checks every request.
+
+A guest that takes over `virtiofsd-ceph` gets no key and no network, and in CephFS still only what the job's user can do. Like Kata's own virtiofsd, though, that process runs as root on the host. Its sandbox holds it to the VM's shared directory, which includes the other directories mounted into the container.
 
 A guest that goes on to take over `cephfs-broker` gets the key. Ceph's path restrictions cover metadata only: with the usual `allow rw tag cephfs data=<fs>` capability, that key can read and write all file data in the filesystem. Use a separate key for these volumes, limited to the needed pools or namespaces.
 
@@ -102,6 +104,11 @@ A guest that goes on to take over `cephfs-broker` gets the key. Ceph's path rest
 - Changes made by other clients can take about a second to appear (`--cache-timeout-ms`).
 - File locks work between processes in the VM, not between VMs.
 - If a broker dies, its volume returns `ENOTCONN` until the VM restarts.
+- Writes are cached, as on other CephFS clients. If Ceph later refuses the data, for example because the pool is full, `fsync` and `close` report it.
+- Appending finds the real end of the file even if another machine has moved it. As with `ceph-fuse`, two machines that append at the same instant can still overwrite each other's data.
+- A file opened with `O_APPEND` cannot be mapped with `MAP_SHARED` on older guest kernels.
+- POSIX ACLs that others have set are enforced, but the job cannot see or change them. The guest kernel checks the ordinary mode first, so an ACL cannot give a job more than the mode shows for its user and groups.
+- A VM can keep about a million files in its cache of names and attributes, then gets `ENFILE` until it drops some. Jobs that walk larger trees can hit this.
 - Extended attributes need `--xattr` in `virtio_fs_extra_args`; only `user.*` can be set.
 
 ## Check a host

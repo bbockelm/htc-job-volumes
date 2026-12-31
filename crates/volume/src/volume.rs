@@ -1,12 +1,13 @@
 //! A volume is a directory: `options` holds what Docker asked for and `mnt` is
-//! the broker's placeholder. Its broker is a systemd unit named after it.
+//! the broker's placeholder. `mounting` is there while Docker waits for a mount.
+//! Its broker is a systemd unit named after it.
 
 use crate::{config, Fallible, Opt};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fs::{self, DirBuilder};
 use std::io;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Mutex;
@@ -87,8 +88,18 @@ fn look_up(name: &str) -> Fallible<User> {
 
 impl Volumes {
     pub fn new(opt: Opt) -> Fallible<Volumes> {
-        mkdir(&opt.state, 0o755)?;
-        Ok(Volumes { opt, busy: Mutex::new(Vec::new()) })
+        mkdir(&opt.state, 0o700)?;
+        // Earlier versions left it open.
+        fs::set_permissions(&opt.state, PermissionsExt::from_mode(0o700)).map_err(context(opt.state.display()))?;
+        let volumes = Volumes { opt, busy: Mutex::new(Vec::new()) };
+        for (name, mnt) in volumes.list()? {
+            // Docker was told that this mount failed, and will not undo it.
+            if mnt.with_file_name("mounting").exists() {
+                eprintln!("removing volume {name}: its mount was interrupted");
+                volumes.remove(&name).unwrap_or_else(|e| eprintln!("{e}"));
+            }
+        }
+        Ok(volumes)
     }
 
     fn dir(&self, name: &str) -> Fallible<PathBuf> {
@@ -163,12 +174,19 @@ impl Volumes {
 
     /// Start the volume's broker and wait until it has mounted CephFS.
     pub fn mount(&self, name: &str) -> Fallible<PathBuf> {
+        let start = Instant::now();
         let mnt = self.get(name)?;
         let _busy = self.claim(name)?;
         if self.active(name)? {
             return Err(format!("volume {name} is in use by another container"));
         }
-        self.start(name, &mnt).inspect_err(|_| {
+        let mounting = mnt.with_file_name("mounting");
+        fs::write(&mounting, "").map_err(context(mounting.display()))?;
+        // Docker's patience also covers the wait for an earlier broker.
+        let timeout = Duration::from_secs(self.opt.mount_timeout.into()).saturating_sub(start.elapsed());
+        let started = self.start(name, &mnt, timeout.max(Duration::from_secs(5)));
+        let started = started.and_then(|()| fs::remove_file(&mounting).map_err(context(mounting.display())));
+        started.inspect_err(|_| {
             // Docker does not unmount what never mounted, so nothing else
             // would remove the volume.
             if let Some(dir) = mnt.parent() {
@@ -180,7 +198,7 @@ impl Volumes {
         Ok(mnt)
     }
 
-    fn start(&self, name: &str, mnt: &Path) -> Fallible<()> {
+    fn start(&self, name: &str, mnt: &Path, timeout: Duration) -> Fallible<()> {
         let file = mnt.with_file_name("options");
         let text = fs::read(&file).map_err(context(file.display()))?;
         let opts: HashMap<String, String> =
@@ -196,9 +214,12 @@ impl Volumes {
             format!("--description=CephFS volume {name}"),
             // Wait for the broker to report that it is ready.
             "--service-type=notify".into(),
-            format!("--property=TimeoutStartSec={}", self.opt.mount_timeout),
+            format!("--property=TimeoutStartSec={}", timeout.as_secs()),
             // Ceph keeps a killed client's locks until its session times out.
             "--property=SendSIGKILL=no".into(),
+            // Longer than the broker's own limit.
+            "--property=TimeoutStopSec=330".into(),
+            format!("--property=MemoryMax={}", self.opt.memory_max),
             "--property=LimitNOFILE=524288".into(),
             "--".into(),
             self.opt.broker.display().to_string(),

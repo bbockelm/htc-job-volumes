@@ -207,7 +207,7 @@ def main():
         log = open(top + "/virtiofsd.log", "w+")
         fd = listener.fileno()
         fsd = subprocess.Popen(["/usr/libexec/virtiofsd-ceph", "--cache=auto", f"--shared-dir={share}", f"--fd={fd}",
-                                "--thread-pool-size=16", "--announce-submounts"], pass_fds=[fd], stderr=log)
+                                "--thread-pool-size=256", "--announce-submounts"], pass_fds=[fd], stderr=log)
         listener.close()
         os.mkdir(f"{share}/{volume}")
         run("mount", "--bind", f"{STATE}/{name}/mnt", f"{share}/{volume}")

@@ -16,7 +16,7 @@ pub mod sock;
 
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// Name of the broker's socket inside the placeholder directory.
 pub const SOCKET_NAME: &str = ".cephfs-broker.sock";
 /// Shared buffer per lane; matches virtiofsd's largest read or write.
@@ -115,7 +115,8 @@ pub enum Request {
     Lookup { parent: u64, name: Name },
     Forget { nodes: Vec<(u64, u64)> },
     Getattr { node: u64 },
-    Setattr { node: u64, set: SetAttr },
+    /// `fh` is the open file the change was made through, if any.
+    Setattr { node: u64, set: SetAttr, fh: Option<u64> },
     Readlink { node: u64 },
     Symlink { parent: u64, name: Name, target: Vec<u8> },
     Mknod { parent: u64, name: Name, mode: u32 },
@@ -128,8 +129,11 @@ pub enum Request {
     Create { parent: u64, name: Name, mode: u32, flags: u32 },
     /// The data is left at the end of the lane's buffer.
     Read { fh: u64, off: u64, len: u32 },
-    /// The data is taken from the start of the lane's buffer.
-    Write { fh: u64, off: u64, len: u32 },
+    /// The data is taken from the start of the lane's buffer. To append, the
+    /// broker finds the end of the file itself and `off` is ignored.
+    Write { fh: u64, off: u64, len: u32, append: bool },
+    /// Report writes that failed after they were accepted.
+    Flush { fh: u64 },
     Fsync { fh: u64, datasync: bool },
     Fallocate { fh: u64, mode: u32, off: u64, len: u64 },
     Lseek { fh: u64, off: u64, whence: u32 },

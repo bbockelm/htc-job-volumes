@@ -26,11 +26,12 @@ volume() { echo "type=volume,source=$1,target=/data,volume-nocopy,volume-driver=
 echo "host: $(nproc) CPUs, $(free -m | awk '/Mem/ {print $2}') MB"
 kernel=$(basename "$(readlink -f /opt/kata/share/kata-containers/vmlinux.container)" | sed 's/^vmlinux-//; s/-[0-9]*$//')
 check "container runs on Kata's kernel" "$kernel" "$(kata busybox uname -r)"
-for n in 1 2 2 4 2; do
+for n in 1 2 4; do
+	[ $n -le "$(nproc)" ] || continue
 	since=$(date '+%F %T')
 	got=$(kata --cpus $n busybox nproc)
 	check "VM has the CPUs asked for" $n "$got"
-	[ "$got" = $n ] || journalctl --no-pager -t kata --since "$since" | grep -iE "smp|vcpu|console|error|warn|fail|panic|timeout" | cut -c1-600 | tail -60
+	[ "$got" = $n ] || journalctl --no-pager -t kata --since "$since" | grep -E "qemu (args|stderr)|vcpu" | cut -c1-6000 | tail -80
 done
 check "names resolve" yes "$(kata busybox sh -c 'nslookup github.com >/dev/null 2>&1 && echo yes')"
 check "job writes and reads CephFS" "hello 1001" \

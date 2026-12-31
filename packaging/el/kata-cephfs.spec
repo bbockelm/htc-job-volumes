@@ -2,7 +2,7 @@
 %global kataconf %{_sysconfdir}/kata-containers/runtime-rs/config.d
 
 Name:           kata-cephfs
-Version:        0.2.1
+Version:        0.2.2
 Release:        1%{?dist}
 Summary:        CephFS volumes for Kata Containers through per-job libcephfs brokers
 License:        Apache-2.0 AND BSD-3-Clause
@@ -70,6 +70,14 @@ install -D -m 0644 packaging/el/sysusers.conf %{buildroot}%{_sysusersdir}/%{name
 %{_sysusersdir}/%{name}.conf
 
 %changelog
+* Wed Dec 30 2026 kata-cephfs maintainers - 0.2.2-1
+- Report writes that failed late from fsync and close
+- Append at the end of the file even when another machine has moved it
+- Keep the rest of a container working while Ceph does not answer
+- Limit the memory of each broker, and how long starting and stopping can take
+- Honour ACLs, and check requests more strictly
+- Undo a mount that was interrupted by a restart of the plugin
+
 * Wed Dec 30 2026 kata-cephfs maintainers - 0.2.1-1
 - Add the READAHEAD_MB setting for shares
 - Remove a volume when CephFS cannot be mounted for it

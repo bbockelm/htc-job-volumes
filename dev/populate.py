@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Lay out the test filesystem as Ceph's admin user."""
+import struct
+
 import cephfs
 
 fs = cephfs.LibCephFS(conffile="/etc/ceph/ceph.conf", auth_id="admin",
-                      conf={"client_permissions": "false", "keyring": "/etc/ceph/ceph.client.admin.keyring"})
+                      conf={"client_permissions": "false", "client_acl_type": "posix_acl",
+                            "keyring": "/etc/ceph/ceph.client.admin.keyring"})
 fs.mount()
 
 
@@ -19,6 +22,15 @@ def file(path, data, mode, uid, gid):
     fs.close(fd)
     fs.chown(path, uid, gid)
     fs.chmod(path, mode)
+
+
+def acl(path, user, group, mask, named):
+    """Set an ACL with entries for some user IDs besides the owner's."""
+    entry = lambda tag, perm, who=0xffffffff: struct.pack("<HHI", tag, perm, who)
+    data = struct.pack("<I", 2) + entry(1, user)
+    data += b"".join(entry(2, perm, who) for who, perm in named.items())
+    data += entry(4, group) + entry(0x10, mask) + entry(0x20, 0)
+    fs.setxattr(path, "system.posix_acl_access", data, 0)
 
 
 def remove(path):
@@ -44,6 +56,14 @@ directory(b"/shared/project", 0o2770, 0, 2000)
 file(b"/shared/bob/secret", b"bob's secret", 0o600, 1002, 1002)
 file(b"/shared/bob-open/private", b"bob's private", 0o600, 1002, 1002)
 file(b"/shared/bob-open/public", b"bob's public", 0o644, 1002, 1002)
+file(b"/shared/bob-open/acl-other", b"for 3333", 0o600, 1002, 2000)
+acl(b"/shared/bob-open/acl-other", 6, 0, 6, {3333: 6})
+file(b"/shared/bob-open/acl-alice", b"for alice", 0o600, 1002, 1002)
+acl(b"/shared/bob-open/acl-alice", 6, 0, 4, {1001: 4})
+for name in (b"tool", b"tool2"):
+    file(b"/shared/project/" + name, b"#!/bin/sh", 0o6775, 1002, 2000)
+file(b"/shared/bob-open/tool", b"#!/bin/sh", 0o6755, 1002, 1002)
+directory(b"/shared/drop", 0o2777, 0, 2000)
 directory(b"/outside", 0o777)
 file(b"/outside/file", b"outside", 0o666, 1001, 1001)
 fs.unmount()

@@ -32,13 +32,13 @@ def fails(want, f, *args):
     raise AssertionError(f"{getattr(f, '__name__', f)}{args} should have failed")
 
 
-def as_user(uid, f):
+def as_user(uid, f, groups=()):
     """Run f in a child as uid; report its exception here."""
     r, w = os.pipe()
     pid = os.fork()
     if pid == 0:
         try:
-            os.setgroups([])
+            os.setgroups(groups)
             os.setresgid(uid, uid, uid)
             os.setresuid(uid, uid, uid)
             f()
@@ -80,6 +80,19 @@ def job_user_can_work():
         with open("data", "ab") as f:
             f.write(b"tail")
         assert open("data", "rb").read() == data[:1000] + b"tail"
+        fd = os.open("data", os.O_RDWR | os.O_APPEND)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, b"!")
+        # Once O_APPEND is off, writes go where they are told to.
+        fcntl.fcntl(fd, fcntl.F_SETFL, 0)
+        os.pwrite(fd, b"T", 1000)
+        assert os.pread(fd, 100, 1000) == b"Tail!"
+        os.close(fd)
+        fd = os.open("read-only", os.O_RDWR | os.O_CREAT, 0o444)
+        os.ftruncate(fd, 10)
+        assert os.fstat(fd).st_size == 10
+        os.close(fd)
+        os.unlink("read-only")
         os.rename("data", "renamed")
         os.link("renamed", "hard")
         os.symlink("renamed", "soft")
@@ -169,6 +182,17 @@ def mmap_and_sparse_files():
         with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ) as m:
             assert m[5000:5005] == b"hello" and m[-1] == 0
     as_user(JOB, work)
+
+
+@test
+def overwriting_a_colleagues_setuid_file():
+    def work():
+        path = S + "/project/tool2"
+        with open(path, "wb") as f:
+            f.write(b"new contents")
+        assert open(path, "rb").read() == b"new contents"
+        assert os.stat(path).st_mode & 0o7777 == 0o775
+    as_user(JOB, work, [2000])
 
 
 @test
