@@ -32,6 +32,12 @@ for n in 1 2 4; do
 	got=$(kata --cpus $n busybox nproc)
 	check "VM has the CPUs asked for" $n "$got"
 	[ "$got" = $n ] || journalctl --no-pager -t kata --since "$since" | grep -E "qemu (args|stderr)|vcpu" | cut -c1-6000 | tail -80
+	check "VM has the CPUs asked for, with a memory limit" $n "$(kata --cpus $n --memory 512m busybox nproc)"
+done
+for mb in 256 4096; do
+	got=$(kata --cpus 1 --memory ${mb}m busybox awk '/^MemAvailable/ {print int($2/1024)}' /proc/meminfo)
+	echo "limit $mb MB: $got MB available"
+	check "the whole memory limit is available" yes "$([ "$got" -ge $mb ] && echo yes)"
 done
 check "names resolve" yes "$(kata busybox sh -c 'nslookup github.com >/dev/null 2>&1 && echo yes')"
 check "job writes and reads CephFS" "hello 1001" \
