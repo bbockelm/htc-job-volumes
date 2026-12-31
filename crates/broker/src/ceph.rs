@@ -13,12 +13,16 @@ mod ffi {
 }
 
 use cephfs_proto::*;
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 use std::io::{Error, Result};
 use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::outcome;
 
 const NOFOLLOW: u32 = libc::AT_SYMLINK_NOFOLLOW as u32;
 const WANT: u32 = ffi::CEPH_STATX_BASIC_STATS;
@@ -88,7 +92,7 @@ impl Setup {
         let cm = self.0;
         std::mem::forget(self);
         let root = unsafe { ffi::ceph_userperm_new(0, 0, 0, ptr::null_mut()) };
-        let mount = Arc::new(Mount { cm, perm, root, _groups: groups });
+        let mount = Arc::new(Mount { cm, perm, root, closed: Mutex::default(), _groups: groups });
         if root.is_null() {
             return Err(Error::from_raw_os_error(libc::ENOMEM));
         }
@@ -107,6 +111,7 @@ pub struct Mount {
     perm: *mut ffi::UserPerm,
     /// Only for what an open file already entitles the job to.
     root: *mut ffi::UserPerm,
+    closed: Mutex<VecDeque<Closed>>,
     /// Points into this; never changed.
     _groups: Box<[u32]>,
 }
@@ -167,17 +172,36 @@ unsafe impl Sync for File {}
 impl Drop for File {
     fn drop(&mut self) {
         let watch = *self.watch.get_mut().unwrap();
-        let ret = unsafe {
-            if !watch.is_null() {
-                ffi::ceph_ll_close(self.m.cm, watch);
-            }
-            ffi::ceph_ll_close(self.m.cm, self.p)
-        };
-        if ret < 0 && self.writable && ret != -self.reported.load(Ordering::Relaxed) {
-            eprintln!("cephfs-broker: data was lost after the job closed a file: {}", Error::from_raw_os_error(-ret));
+        // What was written may still be on its way, and once no handle is left
+        // libcephfs tells nobody that it failed.
+        if !watch.is_null() {
+            self.m.settle(Closed { watch, inode: self.inode, since: Instant::now() });
+        }
+        let ret = unsafe { ffi::ceph_ll_close(self.m.cm, self.p) };
+        if ret < 0 && self.writable && watch.is_null() && ret != -self.reported.load(Ordering::Relaxed) {
+            lost(ret);
         }
     }
 }
+
+fn lost(ret: i32) {
+    outcome::failed(&format!("data was lost after a file was closed: {}", Error::from_raw_os_error(-ret)));
+}
+
+/// A written file that the job has closed.
+struct Closed {
+    /// Collects the errors, and keeps `inode` alive.
+    watch: *mut ffi::Fh,
+    inode: *mut ffi::Inode,
+    since: Instant,
+}
+unsafe impl Send for Closed {}
+
+/// How long to wait before asking whether a closed file is written, and how
+/// many may wait. By then the answer is normally known. A deleted file keeps
+/// its space until it has been dealt with.
+const SETTLE_TIME: Duration = Duration::from_secs(5);
+const MAX_CLOSED: usize = 1024;
 
 struct Cursor {
     p: *mut ffi::ceph_dir_result,
@@ -267,6 +291,38 @@ impl Mount {
 
     pub fn sync(&self) -> Result<()> {
         check(unsafe { ffi::ceph_sync_fs(self.cm) } as i64).map(drop)
+    }
+
+    fn settle(&self, file: Closed) {
+        let mut closed = self.closed.lock().unwrap();
+        closed.push_back(file);
+        let oldest = if closed.len() > MAX_CLOSED { closed.pop_front() } else { None };
+        drop(closed);
+        oldest.into_iter().for_each(|f| self.check_closed(f));
+    }
+
+    /// Wait until a closed file is written and see whether that worked.
+    fn check_closed(&self, file: Closed) {
+        // Safe: the handle is open until here, and with it goes the inode.
+        let (sync, close) = unsafe {
+            (ffi::ceph_ll_sync_inode(self.cm, file.inode, 1), ffi::ceph_ll_close(self.cm, file.watch))
+        };
+        if sync < 0 || close < 0 {
+            lost(if close < 0 { close } else { sync });
+        }
+    }
+
+    /// Check on the files that were closed a while ago, or on all of them.
+    pub fn check_all_closed(&self, all: bool) {
+        loop {
+            let mut closed = self.closed.lock().unwrap();
+            if !closed.front().is_some_and(|f| all || f.since.elapsed() >= SETTLE_TIME) {
+                return;
+            }
+            let file = closed.pop_front();
+            drop(closed);
+            file.into_iter().for_each(|f| self.check_closed(f));
+        }
     }
 }
 

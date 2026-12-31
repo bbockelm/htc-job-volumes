@@ -72,6 +72,7 @@ install -D -m 0644 packaging/el/sysusers.conf %{buildroot}%{_sysusersdir}/%{name
 %changelog
 * Thu Dec 31 2026 kata-cephfs maintainers - 0.2.5-1
 - Add the MAX_FILES setting for shares
+- Add the htcondor option, which has HTCondor run a job again if CephFS failed
 
 * Thu Dec 31 2026 kata-cephfs maintainers - 0.2.4-1
 - Run virtiofsd-ceph in a user namespace where the host allows it

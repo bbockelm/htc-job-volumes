@@ -62,6 +62,7 @@ docker run --runtime io.containerd.kata.v2 --mount \
 | `path` | Directory of the share to mount, such as `a/alice`, instead of the whole share. |
 | `show` | Hide everything at the top of the volume except what the user can read in one of these ways: `user` (as its owner), `group` (as a member of its group), `world` (as anyone else). Join several with `+`. |
 | `read_only` | `true` to refuse all changes. |
+| `htcondor` | `true` to have HTCondor run the job again if CephFS failed under it; see below. |
 
 The user must be allowed to pass through each directory above `path`, and no part of `path` may be a symbolic link. If the directory is missing or out of reach, the container does not start.
 
@@ -83,7 +84,7 @@ DOCKER_VOLUMES = $(DOCKER_VOLUMES) CEPH_STAGING
 DOCKER_MOUNT_VOLUMES = $(DOCKER_MOUNT_VOLUMES) CEPH_STAGING
 DOCKER_VOLUME_DIR_CEPH_STAGING = strcat("staging_", splitSlotName(MY.Name)[0], "_", TARGET.ClusterId, "_", TARGET.ProcId, ":/staging/", $(CEPH_HOME))
 DOCKER_VOLUME_DIR_CEPH_STAGING_TYPE = volume
-DOCKER_VOLUME_DIR_CEPH_STAGING_MOUNT_OPTS = strcat("volume-nocopy,volume-driver=cephfs,volume-opt=share=STAGING,volume-opt=user=", $(CEPH_USER), ",volume-opt=path=", $(CEPH_HOME))
+DOCKER_VOLUME_DIR_CEPH_STAGING_MOUNT_OPTS = strcat("volume-nocopy,volume-driver=cephfs,volume-opt=share=STAGING,volume-opt=user=", $(CEPH_USER), ",volume-opt=htcondor=true,volume-opt=path=", $(CEPH_HOME))
 DOCKER_VOLUME_DIR_CEPH_STAGING_MOUNT_IF = (TARGET.UidDomain == "$(UID_DOMAIN)") && (TARGET.RunAsOwner =!= False) && (substr(strcat(".", MY.ClientMachine), -size(".$(UID_DOMAIN)")) == ".$(UID_DOMAIN)")
 DOCKER_EXTRA_ARGUMENTS = $(DOCKER_EXTRA_ARGUMENTS) --runtime=io.containerd.kata.v2 --cpus=4
 ```
@@ -95,7 +96,7 @@ DOCKER_VOLUMES = $(DOCKER_VOLUMES) CEPH_PROJECTS
 DOCKER_MOUNT_VOLUMES = $(DOCKER_MOUNT_VOLUMES) CEPH_PROJECTS
 DOCKER_VOLUME_DIR_CEPH_PROJECTS = strcat("projects_", splitSlotName(MY.Name)[0], "_", TARGET.ClusterId, "_", TARGET.ProcId, ":/projects")
 DOCKER_VOLUME_DIR_CEPH_PROJECTS_TYPE = volume
-DOCKER_VOLUME_DIR_CEPH_PROJECTS_MOUNT_OPTS = strcat("volume-nocopy,volume-driver=cephfs,volume-opt=share=PROJECTS,volume-opt=show=user+group,volume-opt=user=", $(CEPH_USER))
+DOCKER_VOLUME_DIR_CEPH_PROJECTS_MOUNT_OPTS = strcat("volume-nocopy,volume-driver=cephfs,volume-opt=share=PROJECTS,volume-opt=htcondor=true,volume-opt=show=user+group,volume-opt=user=", $(CEPH_USER))
 DOCKER_VOLUME_DIR_CEPH_PROJECTS_MOUNT_IF = $(DOCKER_VOLUME_DIR_CEPH_STAGING_MOUNT_IF)
 ```
 
@@ -103,6 +104,27 @@ DOCKER_VOLUME_DIR_CEPH_PROJECTS_MOUNT_IF = $(DOCKER_VOLUME_DIR_CEPH_STAGING_MOUN
 - Build these options only from attributes that users cannot set. A comma in a value would start another option, such as a different `user`.
 - If other volumes already mount all of `/staging` or `/projects`, turn them off for these jobs.
 - Kata sizes the VM from `--cpus`, which is the same for every job here. Without it, a job gets one CPU.
+
+### When CephFS fails under a job
+
+A job may ignore errors from CephFS and exit with 0. With `htcondor=true`, the plugin checks each volume when the container exits. If something went wrong, it writes the reason to `.job_wrapper_failure` in the job's scratch directory. The starter then drops the results and puts the job back in the queue. It does this whatever the job's exit code, and without `USER_JOB_WRAPPER`. A file that a job wrapper has written is left alone.
+
+These count as failures:
+
+- The broker died.
+- The job got an I/O error, or Ceph dropped the broker.
+- Data was lost after the job closed the file, or did not reach Ceph within 45 seconds of the job's end (`--unmount-timeout`).
+- The job ran into `MAX_FILES`.
+
+Other errors, such as a missing file or no permission, are left to the job. So are a full filesystem and an exceeded quota, if a call to `write` or `fsync` returned the error. If it came later, or only from `close`, it counts as a failure: a process that exits closes its files too, and nobody sees the result.
+
+To hold jobs that keep failing, on the access point:
+
+```
+SYSTEM_PERIODIC_HOLD_NAMES = $(SYSTEM_PERIODIC_HOLD_NAMES) StarterErrors
+SYSTEM_PERIODIC_HOLD_StarterErrors = JobStatus == 1 && NumVacatesByReason.StarterError > 5
+SYSTEM_PERIODIC_HOLD_StarterErrors_REASON = strcat("Failed too often on execution points. Last: ", VacateReason)
+```
 
 ## Use without Docker's plugin
 

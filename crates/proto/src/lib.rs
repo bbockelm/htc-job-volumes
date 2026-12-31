@@ -16,7 +16,7 @@ pub mod sock;
 
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 /// Name of the broker's socket inside the placeholder directory.
 pub const SOCKET_NAME: &str = ".cephfs-broker.sock";
 /// Shared buffer per lane; matches virtiofsd's largest read or write.
@@ -130,8 +130,10 @@ pub enum Request {
     /// The data is left at the end of the lane's buffer.
     Read { fh: u64, off: u64, len: u32 },
     /// The data is taken from the start of the lane's buffer. To append, the
-    /// broker finds the end of the file itself and `off` is ignored.
-    Write { fh: u64, off: u64, len: u32, append: bool },
+    /// broker finds the end of the file itself and `off` is ignored. `delayed`
+    /// says that the guest kernel writes this back on its own, so that no
+    /// program waits for the outcome.
+    Write { fh: u64, off: u64, len: u32, append: bool, delayed: bool },
     /// Report writes that failed after they were accepted.
     Flush { fh: u64 },
     Fsync { fh: u64, datasync: bool },

@@ -82,14 +82,14 @@ class Files:
         assert kind == 2, (name, kind, node)
         return node
 
-    def write(self, parent, name, data):
+    def write(self, parent, name, data, sync=True):
         kind, *_, fh = self.call(14, parent, name, 0o644, os.O_RDWR)
         assert kind == 3, (name, kind)
         for off in range(0, len(data), self.LANE):
             part = data[off:off + self.LANE]
             os.pwrite(self.memory, part, 0)
-            assert self.call(16, fh, off, len(part), 0) == [6, len(part)]
-        assert self.call(18, fh, 0) == [0], "fsync"
+            assert self.call(16, fh, off, len(part), 0, 0) == [6, len(part)]
+        assert not sync or self.call(18, fh, 0) == [0], "fsync"
         return fh
 
     def read(self, fh, off, size):
@@ -161,6 +161,53 @@ def test_sandboxed_broker_moves_data():
         assert bad not in log, log
     run("docker", "rm", "-f", "c1")
     wait("volume gone", lambda: gone("d1"))
+
+
+def job(name, *opts, command="exit 0", nested=False, label="True", during=lambda: None):
+    """Run a container the way HTCondor does; return what its starter would find."""
+    slot = f"/execute/dir_{name}"
+    scratch = slot + "/scratch" if nested else slot
+    os.makedirs(scratch)
+    open(scratch + "/.job.ad", "w").close()
+    os.chown(scratch, 1001, 1001)
+    run("docker", "create", "--name", name, "--label", f"org.htcondorproject={label}", "--volume", f"{slot}:{slot}",
+        "--workdir", scratch, "--user", "1001:1001", "--mount", mount(name, "share=SHARED", "user=alice", "htcondor=true", *opts),
+        IMAGE, "sh", "-c", f"while [ ! -e go ]; do sleep 0.1; done; {command}")
+    waiting = subprocess.Popen(["docker", "start", "-a", name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    wait("start", lambda: state(name) == "active" or waiting.poll() is not None)
+    if waiting.poll() is None:
+        during()
+        open(scratch + "/go", "w").close()
+    out = waiting.communicate(timeout=60)[0]
+    # At once, as the starter does.
+    failure = scratch + "/.job_wrapper_failure"
+    found = open(failure).read().strip() if os.path.exists(failure) else None
+    if found is not None:
+        assert os.stat(failure).st_uid == 1001
+    run("docker", "rm", name)
+    return waiting.returncode, found, out
+
+
+def test_htcondor_learns_of_failures():
+    def write(name, close=True):
+        control = router(name, greet=False)
+        files = Files(control)
+        fh = files.write(files.lookup(1, b"alice"), name.encode(), os.urandom(3 << 20), sync=False)
+        if close:
+            assert files.call(21, fh) == [0]
+        return control, files
+
+    assert job("h1", during=lambda: write("h1"))[:2] == (0, None)
+    assert job("h2", nested=True)[:2] == (0, None)
+    wait("volumes gone", lambda: gone("h1") and gone("h2"))
+    crash = lambda name: lambda: os.kill(int(run("systemctl", "show", "-P", "MainPID", f"cephfs-volume-{name}.service")), 9)
+    assert job("h3", during=crash("h3"))[:2] == (0, "CephFS volume h3: its broker died")
+    assert job("h4", during=crash("h4"), nested=True, command="exit 5")[:2] == (5, "CephFS volume h4: its broker died")
+    said = job("h5", during=crash("h5"), command="echo from the wrapper > .job_wrapper_failure; exit 1")
+    assert said[:2] == (1, "from the wrapper"), said
+    wait("volumes gone", lambda: gone("h3") and gone("h4") and gone("h5"))
+    code, _, out = job("h6", label="other")
+    assert code != 0 and "is not used by an HTCondor job" in out, out
 
 
 def test_share_settings():
@@ -283,7 +330,7 @@ def test_unreachable_ceph_is_given_up_on():
     dropin = "/run/systemd/system/cephfs-volume-plugin.service.d"
     os.makedirs(dropin)
     with open(dropin + "/t.conf", "w") as f:
-        f.write("[Service]\nExecStart=\nExecStart=/usr/libexec/cephfs-volume-plugin --mount-timeout=8 --unit-property=TasksMax=300\n")
+        f.write("[Service]\nExecStart=\nExecStart=/usr/libexec/cephfs-volume-plugin --mount-timeout=8 --unmount-timeout=6 --unit-property=TasksMax=300\n")
     run("systemctl", "daemon-reload")
     run("systemctl", "restart", "cephfs-volume-plugin.service")
     create("c1", "v8", "share=SHARED", "user=alice")
@@ -293,6 +340,22 @@ def test_unreachable_ceph_is_given_up_on():
         assert time.time() - start < 20, "gave up slowly"
         wait("broker gone", lambda: gone("v8"), 5)
     run("docker", "rm", "-f", "c1")
+    dropped = unreachable()
+    held = []
+    def lose():
+        control = router("h7", greet=False)
+        files = Files(control)
+        fh = files.write(files.lookup(1, b"alice"), b"h7", b"start", sync=False)
+        dropped.__enter__()
+        assert files.call(16, fh, 0, 100000, 0, 0) == [6, 100000]
+        held.append((control, files))
+    try:
+        start = time.time()
+        code, found, _ = job("h7", during=lose)
+        assert code == 0 and "was not written within 6 seconds" in found, found
+        assert time.time() - start < 30
+    finally:
+        dropped.__exit__()
     create("c1", "v9", "share=SHARED", "user=alice")
     run("docker", "start", "c1")
     assert run("systemctl", "show", "-P", "TasksMax", "cephfs-volume-v9.service") == "300"

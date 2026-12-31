@@ -1,12 +1,15 @@
 //! A volume is a directory: `options` holds what Docker asked for and `mnt` is
 //! the broker's placeholder. `mounting` is there while Docker waits for a mount.
+//! `report` is where the broker says how it went. `scratch` names the directory
+//! of the HTCondor job that has to know.
 //! Its broker is a systemd unit named after it.
 
-use crate::{config, Fallible, Opt};
+use crate::{config, htcondor, Fallible, Opt};
 use std::collections::HashMap;
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, DirBuilder};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -170,7 +173,7 @@ impl Volumes {
     pub fn create(&self, name: &str, opts: &HashMap<String, String>) -> Fallible<()> {
         let dir = self.dir(name)?;
         for key in opts.keys() {
-            if !["share", "user", "path", "show", "read_only"].contains(&key.as_str()) {
+            if !["share", "user", "path", "show", "read_only", "htcondor"].contains(&key.as_str()) {
                 return Err(format!("unknown option {key}"));
             }
         }
@@ -179,8 +182,10 @@ impl Volumes {
                 return Err(format!("option {key} is required"));
             }
         }
-        if opts.get("read_only").is_some_and(|v| v != "true" && v != "false") {
-            return Err("option read_only must be true or false".into());
+        for key in ["read_only", "htcondor"] {
+            if opts.get(key).is_some_and(|v| v != "true" && v != "false") {
+                return Err(format!("option {key} must be true or false"));
+            }
         }
         if let Some(path) = opts.get("path") {
             check_path(path)?;
@@ -264,6 +269,14 @@ impl Volumes {
         let user = look_up(&opts["user"])?;
         let run_as = look_up(&self.opt.broker_user)?;
 
+        if opts.get("htcondor").is_some_and(|v| v == "true") {
+            let scratch = htcondor::scratch(&self.opt.docker_socket, name)?;
+            let file = mnt.with_file_name("scratch");
+            fs::write(&file, scratch.as_os_str().as_bytes()).map_err(context(file.display()))?;
+        }
+        let report = mnt.with_file_name("report");
+        fs::write(&report, "").map_err(context(report.display()))?;
+
         let unit = unit(name);
         let mut args = vec![
             "--quiet".to_string(),
@@ -278,7 +291,7 @@ impl Volumes {
             "--property=TimeoutStopSec=330".into(),
             format!("--property=MemoryMax={}", self.opt.memory_max),
             "--property=LimitNOFILE=524288".into(),
-            format!("--property=ReadWritePaths={}", mnt.display()),
+            format!("--property=ReadWritePaths={} {}", mnt.display(), report.display()),
         ];
         args.extend(SANDBOX.iter().map(|p| format!("--property={p}")));
         if !in_home(&share.keyring) && !share.conf.as_deref().is_some_and(in_home) {
@@ -290,6 +303,7 @@ impl Volumes {
         // systemd would expand ${NAME}.
         let mut arg = |option: &str, value: &str| args.push(format!("--{option}={}", value.replace('$', "$$")));
         arg("placeholder", &mnt.display().to_string());
+        arg("report", &report.display().to_string());
         arg("root", &share.path);
         if let Some(path) = opts.get("path") {
             arg("path", path);
@@ -341,11 +355,47 @@ impl Volumes {
         }
     }
 
+    /// Wait for the broker to say that everything is in Ceph.
+    fn wait_for_data(&self, name: &str, report: &Path) -> Fallible<()> {
+        let deadline = Instant::now() + Duration::from_secs(self.opt.unmount_timeout.into());
+        loop {
+            // In this order: it reports before it exits.
+            let gone = systemctl(&["show", "--property=ActiveState", "--value", &unit(name)])
+                .is_ok_and(|out| ["inactive", "failed"].contains(&String::from_utf8_lossy(&out.stdout).trim()));
+            let text = fs::read_to_string(report).map_err(context(report.display()))?;
+            match text.trim() {
+                "ok" => return Ok(()),
+                "" if gone => return Err("its broker died".into()),
+                "" if Instant::now() >= deadline => {
+                    return Err(format!("its data was not written within {} seconds", self.opt.unmount_timeout));
+                }
+                "" => thread::sleep(Duration::from_millis(100)),
+                why => return Err(why.into()),
+            }
+        }
+    }
+
     pub fn remove(&self, name: &str) -> Fallible<()> {
         let dir = self.dir(name)?;
         let _busy = self.claim(name)?;
         // Docker must not wait for a slow Ceph to say goodbye.
         systemctl(&["stop", "--no-block", &unit(name)])?;
+        // Except that the job's end hangs on it. Docker reports that only once
+        // we are done here.
+        match fs::read(dir.join("scratch")) {
+            Ok(scratch) => {
+                let scratch = Path::new(OsStr::from_bytes(&scratch));
+                if let Err(why) = self.wait_for_data(name, &dir.join("report")) {
+                    eprintln!("volume {name}: telling HTCondor to run the job again: {why}");
+                    htcondor::fail(scratch, &format!("CephFS volume {name}: {why}"))
+                        .map_err(context(scratch.display()))?;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(context(dir.display())(e)),
+        }
+        // One that crashed would stay in systemd's list.
+        systemctl(&["reset-failed", &unit(name)])?;
         match fs::remove_dir_all(&dir) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(context(dir.display())(e)),
             _ => Ok(()),

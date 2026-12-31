@@ -5,6 +5,7 @@
 
 mod ceph;
 mod confine;
+mod outcome;
 mod serve;
 
 use cephfs_proto::{sock, Hello, Request, LANE_BUF, MAX_LANES, MAX_MSG, SOCKET_NAME, VERSION};
@@ -16,7 +17,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use std::{mem, process, ptr, thread};
 
@@ -51,6 +52,10 @@ struct Opt {
     /// served directory: user, group, world, joined by "+"
     #[arg(long)]
     show: Option<serve::Show>,
+    /// Existing file to write "ok" to once everything the job did is in Ceph,
+    /// or else what went wrong
+    #[arg(long)]
+    report: Option<PathBuf>,
     /// Refuse all changes
     #[arg(long)]
     read_only: bool,
@@ -268,21 +273,28 @@ fn shared(len: usize) -> io::Result<(OwnedFd, *mut u8)> {
     }
 }
 
+/// The router has gone, as it does when the VM stops.
+fn left(e: &Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::EPIPE | libc::ECONNRESET))
+}
+
 fn lane(broker: &serve::Broker, sock: &OwnedFd, buf: serve::Buf) {
     let mut msg = vec![0; MAX_MSG];
     loop {
         match sock::recv::<Request>(sock, &mut msg, false) {
             Ok(Some((req, _))) => {
                 if let Err(e) = sock::send(sock, &broker.handle(req, &buf), &[]) {
-                    if e.raw_os_error() != Some(libc::EPIPE) {
-                        eprintln!("cephfs-broker: cannot reply: {e}");
+                    if !left(&e) {
+                        outcome::failed(&format!("cannot reply: {e}"));
                     }
                     return;
                 }
             }
             Ok(None) => return,
             Err(e) => {
-                eprintln!("cephfs-broker: dropping lane: {e}");
+                if !left(&e) {
+                    outcome::failed(&format!("bad request: {e}"));
+                }
                 return;
             }
         }
@@ -310,6 +322,9 @@ fn run(opt: Opt) -> Fallible<()> {
     // Privileged work first, while there is only one thread.
     let key = read_key(&opt.keyring, &opt.id)?;
     let listener = bind(&opt.placeholder)?;
+    if let Some(path) = &opt.report {
+        outcome::report_to(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    }
     let signals = signals().map_err(|e| format!("cannot set up signals: {e}"))?;
     confine::drop_privileges(opt.run_as_uid, opt.run_as_gid, &opt.conf)
         .map_err(|e| format!("cannot drop privileges: {e}"))?;
@@ -364,7 +379,11 @@ fn run(opt: Opt) -> Fallible<()> {
     let timeout = (opt.connect_timeout > 0).then(|| Duration::from_secs(opt.connect_timeout));
     let control = match accept(&listener, &signals, opt.peer_uid, timeout) {
         Ok(Some(control)) => control,
-        Ok(None) => return Ok(()),
+        Ok(None) => {
+            // Never used.
+            outcome::finished();
+            return Ok(());
+        }
         Err(e) if e.kind() == io::ErrorKind::TimedOut => {
             return Err(format!("no router connected within {} seconds", opt.connect_timeout));
         }
@@ -405,6 +424,16 @@ fn run(opt: Opt) -> Fallible<()> {
         })
         .collect();
 
+    let (stop, stopped) = mpsc::channel::<()>();
+    let checker = thread::spawn({
+        let broker = broker.clone();
+        move || {
+            while stopped.recv_timeout(Duration::from_secs(1)) == Err(mpsc::RecvTimeoutError::Timeout) {
+                broker.check_closed_files();
+            }
+        }
+    });
+
     // The router never writes here, so any event means it has gone.
     wait(&control, &signals, None).map_err(io)?;
     // systemd is told not to kill us, so nothing else ends a stop that hangs.
@@ -415,13 +444,17 @@ fn run(opt: Opt) -> Fallible<()> {
     for t in threads {
         let _ = t.join();
     }
+    drop(stop);
+    let _ = checker.join();
     // Closes files and writes everything back. After that only goodbyes are
     // left, which libcephfs can wait for without end.
     let mount = broker.close_all();
-    drop(broker);
-    if let Err(e) = mount.sync() {
-        eprintln!("cephfs-broker: cannot write data back: {e}");
+    mount.check_all_closed(true);
+    if let Err(e) = mount.sync().and_then(|()| broker.verify()) {
+        outcome::failed(&format!("cannot write data back: {e}"));
     }
+    outcome::finished();
+    drop(broker);
     exit_after(UNMOUNT_TIMEOUT, "all data is written, but CephFS did not unmount", 0);
     drop(mount);
     Ok(())

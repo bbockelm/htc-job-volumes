@@ -4,6 +4,7 @@
 //! upgraded while containers run.
 
 mod config;
+mod htcondor;
 mod volume;
 
 use clap::Parser;
@@ -40,6 +41,12 @@ struct Opt {
     /// Seconds to wait for Ceph; Docker itself gives up after 120
     #[arg(long, default_value_t = 90)]
     mount_timeout: u32,
+    /// Seconds to wait for a volume's data to reach Ceph, for the htcondor
+    /// option; Docker itself gives up after 60
+    #[arg(long, default_value_t = 45)]
+    unmount_timeout: u32,
+    #[arg(long, default_value = "/run/docker.sock")]
+    docker_socket: PathBuf,
     /// Most memory one broker may use, as systemd's MemoryMax
     #[arg(long, default_value = "4G")]
     memory_max: String,

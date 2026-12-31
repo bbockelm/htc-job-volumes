@@ -700,7 +700,7 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Mux<F> {
         // `flags` has the file's present flags, which fcntl can change. Data from
         // a mapping already has its place.
         let append = handle & APPEND != 0 && flags as i32 & libc::O_APPEND != 0 && !delayed_write;
-        match lane.call(&Request::Write { fh: file(handle), off, len, append })? {
+        match lane.call(&Request::Write { fh: file(handle), off, len, append, delayed: delayed_write })? {
             Reply::Count(n) if n <= len as u64 => Ok(n as usize),
             _ => unexpected(),
         }

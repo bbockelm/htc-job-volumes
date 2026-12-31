@@ -108,7 +108,7 @@ impl Ops for Client {
         for (i, chunk) in data.chunks(LANE_BUF).enumerate() {
             let mut lane = self.hold();
             lane.shared().write_all_at(chunk, 0).unwrap();
-            let req = Request::Write { fh, off: (i * LANE_BUF) as u64, len: chunk.len() as u32, append: false };
+            let req = Request::Write { fh, off: (i * LANE_BUF) as u64, len: chunk.len() as u32, append: false, delayed: false };
             assert_eq!(lane.call(&req).unwrap(), Reply::Count(chunk.len() as u64));
         }
         self.call(&Request::Release { fh }).unwrap();
@@ -154,7 +154,7 @@ fn acts_only_as_the_job_user() {
 
     // A read-only handle must not write.
     let mut lane = c.hold();
-    assert_eq!(errno(lane.call(&Request::Write { fh, off: 0, len: 4, append: false })), libc::EBADF);
+    assert_eq!(errno(lane.call(&Request::Write { fh, off: 0, len: 4, append: false, delayed: false })), libc::EBADF);
     drop(lane);
     assert_eq!(c.get(fh, 0, 100), b"bob's public");
 
@@ -384,7 +384,7 @@ fn forged_ids_are_refused() {
     let f = c.put(home, "range", b"abc");
     let fh = c.open(f, libc::O_RDWR).unwrap();
     assert_eq!(errno(c.call(&Request::Read { fh, off: 0, len: LANE_BUF as u32 + 1 })), libc::EINVAL);
-    assert_eq!(errno(c.call(&Request::Write { fh, off: 0, len: u32::MAX, append: false })), libc::EINVAL);
+    assert_eq!(errno(c.call(&Request::Write { fh, off: 0, len: u32::MAX, append: false, delayed: false })), libc::EINVAL);
     assert_eq!(errno(c.call(&Request::Read { fh, off: u64::MAX, len: 1 })), libc::EINVAL);
     let device = Request::Mknod { parent: home, name: b"dev".to_vec(), mode: libc::S_IFBLK | 0o666 };
     assert_eq!(errno(c.call(&device)), libc::EPERM);
@@ -533,7 +533,7 @@ fn nodes_follow_inodes_and_lookups() {
     let written = c.open(a, libc::O_RDWR).unwrap();
     c.call(&Request::Unlink { parent: dir, name: b"gone".to_vec() }).unwrap();
     for req in [
-        Request::Write { fh: written, off: 0, len: 5000, append: false },
+        Request::Write { fh: written, off: 0, len: 5000, append: false, delayed: false },
         Request::Flush { fh: written },
         Request::Fsync { fh: written, datasync: false },
         Request::Flush { fh: written },
@@ -563,7 +563,7 @@ fn read_only_refuses_changes() {
         Request::Open { node: file, flags: (libc::O_RDONLY | libc::O_TRUNC) as u32 },
         Request::Unlink { parent: dir, name: b"secret".to_vec() },
         Request::Create { parent: dir, name: b"n".to_vec(), mode: 0o600, flags: 0 },
-        Request::Write { fh, off: 0, len: 1, append: false },
+        Request::Write { fh, off: 0, len: 1, append: false, delayed: false },
         Request::Setxattr { node: file, name: b"user.x".to_vec(), value: vec![], flags: 0 },
     ] {
         assert_eq!(errno(c.call(&req)), libc::EROFS, "{req:?}");
@@ -670,7 +670,7 @@ fn appends_go_to_the_real_end() {
         let mut lane = c.hold();
         lane.shared().write_all_at(line.as_bytes(), 0).unwrap();
         // As if the guest had never heard of the other's lines.
-        let req = Request::Write { fh, off: 0, len: line.len() as u32, append: true };
+        let req = Request::Write { fh, off: 0, len: line.len() as u32, append: true, delayed: false };
         assert_eq!(lane.call(&req).unwrap(), Reply::Count(line.len() as u64));
         want += &line;
     }
@@ -693,7 +693,7 @@ fn lost_writes_are_reported_to_every_open_file() {
     let id = String::from_utf8(id).unwrap();
     let id = id.trim_start_matches(|c: char| !c.is_ascii_digit());
     let lane = |req| c.hold().call(&req);
-    assert_eq!(lane(Request::Write { fh: writer, off: 0, len: 100_000, append: false }).unwrap(), Reply::Count(100_000));
+    assert_eq!(lane(Request::Write { fh: writer, off: 0, len: 100_000, append: false, delayed: false }).unwrap(), Reply::Count(100_000));
     for fh in [writer, flusher, reader] {
         assert_eq!(c.call(&Request::Flush { fh }).unwrap(), Reply::Ok);
     }
@@ -703,6 +703,75 @@ fn lost_writes_are_reported_to_every_open_file() {
     assert!(c.call(&Request::Fsync { fh: writer, datasync: false }).is_err());
     assert!(c.call(&Request::Flush { fh: flusher }).is_err(), "close() should fail");
     assert_eq!(c.call(&Request::Flush { fh: reader }).unwrap(), Reply::Ok);
+}
+
+/// Run `f` against a broker and return what it reports at the end.
+fn report(extra: &[&str], f: impl FnOnce(&Broker, &Client)) -> String {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = format!("/tmp/broker-report-{}-{n}", std::process::id());
+    std::fs::write(&path, "").unwrap();
+    let mut b = Broker::start(ALICE, &[&["--report", &path], extra].concat());
+    let c = b.connect();
+    f(&b, &c);
+    drop(c);
+    b.wait();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    text.trim().into()
+}
+
+fn evict(c: &Client, node: u64) {
+    let get = Request::Getxattr { node, name: b"ceph.client_id".to_vec(), size: 100 };
+    let Reply::Bytes(id) = c.call(&get).unwrap() else { panic!() };
+    let id = String::from_utf8(id).unwrap();
+    let id = id.trim_start_matches(|c: char| !c.is_ascii_digit());
+    let out = Command::new("ceph").args(["tell", "mds.a", "client", "evict", &format!("id={id}")]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+#[ignore = "needs a cluster"]
+fn reports_whether_everything_reached_ceph() {
+    // Mistakes of the job's own, and a quota that it was told about.
+    let ok = report(&[], |_, c| {
+        let home = c.walk("alice");
+        let fh = c.open(c.put(home, "reported", b"data"), libc::O_RDWR).unwrap();
+        c.call(&Request::Unlink { parent: home, name: b"reported".to_vec() }).unwrap();
+        c.call(&Request::Write { fh, off: 0, len: 10, append: false, delayed: false }).unwrap();
+        c.call(&Request::Release { fh }).unwrap();
+        assert_eq!(errno(c.look(home, "nothing")), libc::ENOENT);
+        assert_eq!(errno(c.look(c.walk("bob"), "secret")), libc::EACCES);
+        let small = c.walk("small");
+        let create = Request::Create { parent: small, name: b"f".to_vec(), mode: 0o644, flags: libc::O_RDWR as u32 };
+        let Reply::Created { fh, .. } = c.call(&create).unwrap() else { panic!() };
+        let write = |i: u64| c.call(&Request::Write { fh, off: i << 20, len: 1 << 20, append: false, delayed: false });
+        let full = (0..64).find_map(|i| write(i).err()).expect("no quota");
+        assert_eq!(full.raw_os_error(), Some(libc::EDQUOT));
+        c.call(&Request::Flush { fh }).unwrap();
+    });
+    assert_eq!(ok, "ok");
+    assert_eq!(report(&[], |_, _| {}), "ok");
+
+    // Written and closed, then lost.
+    let lost = report(&[], |_, c| {
+        let node = c.put(c.walk("alice"), "lost-later", b"");
+        let fh = c.open(node, libc::O_RDWR).unwrap();
+        c.call(&Request::Write { fh, off: 0, len: 100_000, append: false, delayed: false }).unwrap();
+        evict(c, node);
+        // As when the VM stops: nobody asks how it went.
+        c.call(&Request::Release { fh }).unwrap();
+    });
+    assert!(lost.contains("data was lost after a file was closed"), "{lost:?}");
+
+    // Nothing to write, but Ceph has thrown us out.
+    let out = report(&[], |_, c| evict(c, c.walk("alice")));
+    assert!(out.contains("cannot write data back"), "{out:?}");
+
+    let many = report(&["--max-nodes", "2"], |_, c| {
+        assert_eq!(errno(c.call(&Request::Mkdir { parent: c.walk("alice"), name: b"x".to_vec(), mode: 0o755 })), libc::ENFILE);
+    });
+    assert!(many.contains("Too many open files"), "{many:?}");
 }
 
 #[test]
@@ -751,7 +820,7 @@ fn requests_that_make_no_sense_are_refused() {
     let old = c.look(snap, "file").unwrap().0;
     let fh = c.open(old, libc::O_RDONLY).unwrap();
     assert_eq!(c.get(fh, 0, 10), b"data");
-    assert_eq!(errno(c.call(&Request::Write { fh, off: 0, len: 4, append: false })), libc::EBADF);
+    assert_eq!(errno(c.call(&Request::Write { fh, off: 0, len: 4, append: false, delayed: false })), libc::EBADF);
     assert_eq!(errno(c.call(&Request::Fallocate { fh, mode: 0, off: 0, len: 4 })), libc::EBADF);
     assert_eq!(errno(c.open(old, libc::O_RDWR)), libc::EROFS);
     let create = Request::Create { parent: snap, name: name(), mode: 0o644, flags: libc::O_RDWR as u32 };
@@ -868,7 +937,7 @@ fn open_files_keep_their_rights_and_see_their_data() {
     let direct = c.open(node, libc::O_RDWR | libc::O_DIRECT).unwrap();
     let mut lane = c.hold();
     lane.shared().write_all_at(&[b'2'; 4096], 0).unwrap();
-    lane.call(&Request::Write { fh: direct, off: 0, len: 4096, append: false }).unwrap();
+    lane.call(&Request::Write { fh: direct, off: 0, len: 4096, append: false, delayed: false }).unwrap();
     drop(lane);
     assert_eq!(c.get(reader, 0, 4096), [b'2'; 4096]);
 }

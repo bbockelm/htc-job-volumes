@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::ceph::{Dir, File, Found, Inode, Mount, Vino};
+use crate::outcome;
 
 struct Node {
     inode: Arc<Inode>,
@@ -368,6 +369,16 @@ impl Broker {
         self.mount.clone()
     }
 
+    pub fn check_closed_files(&self) {
+        self.mount.check_all_closed(false);
+    }
+
+    /// Whether Ceph still accepts us. Once it does not, changes that it had yet
+    /// to confirm may be lost.
+    pub fn verify(&self) -> Result<()> {
+        self.root.getattr().map(drop)
+    }
+
     fn close(&self, id: u64) {
         let mut handles = self.handles.write().unwrap();
         let handle = handles.by_id.remove(&id);
@@ -420,9 +431,13 @@ impl Broker {
     }
 
     pub fn handle(&self, req: Request, buf: &Buf) -> Reply {
+        let unseen = matches!(req, Request::Flush { .. } | Request::Write { delayed: true, .. });
         match self.dispatch(req, buf) {
             Ok(reply) => reply,
-            Err(e) => Reply::Err(e.raw_os_error().unwrap_or(libc::EIO)),
+            Err(e) => {
+                outcome::judge(&e, unseen);
+                Reply::Err(e.raw_os_error().unwrap_or(libc::EIO))
+            }
         }
     }
 
@@ -547,7 +562,7 @@ impl Broker {
                 };
                 return Ok(Reply::Count(n as u64));
             }
-            R::Write { fh, off, len, append } => {
+            R::Write { fh, off, len, append, delayed: _ } => {
                 let (file, off, len) = (self.writable(fh)?, offset(off)?, len as usize);
                 let off = if append { -1 } else { off };
                 if len > LANE_BUF {
