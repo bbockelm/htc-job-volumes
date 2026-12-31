@@ -212,6 +212,10 @@ pub fn enable_seccomp(action: SeccompAction, allow_remote_logging: bool) -> Resu
     }
 
 
+    // Added to virtiofsd's list: act as the container's user.
+    allow_syscall!(ctx, libc::SYS_setfsgid);
+    allow_syscall!(ctx, libc::SYS_setfsuid);
+
     // Narrower than virtiofsd's list: no new namespaces. clone3 hides its flags,
     // so it is refused in a way that makes the C library use clone.
     let first = |op, datum_a: libc::c_int, datum_b| scmp_arg_cmp { arg: 0, op, datum_a: datum_a as u64, datum_b };

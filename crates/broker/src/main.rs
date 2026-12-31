@@ -8,7 +8,7 @@ mod confine;
 mod outcome;
 mod serve;
 
-use cephfs_proto::{sock, Hello, Request, LANE_BUF, MAX_LANES, MAX_MSG, SOCKET_NAME, VERSION};
+use cephfs_proto::{sock, Hello, MountFlags, Request, LANE_BUF, MAX_LANES, MAX_MSG, SOCKET_NAME, VERSION};
 use clap::Parser;
 use std::ffi::CString;
 use std::io::{self, Error, Write};
@@ -59,6 +59,15 @@ struct Opt {
     /// Refuse all changes
     #[arg(long)]
     read_only: bool,
+    /// Show no setuid or setgid programs
+    #[arg(long)]
+    nosuid: bool,
+    /// Show device files as files of no device
+    #[arg(long)]
+    nodev: bool,
+    /// Show no file as executable
+    #[arg(long)]
+    noexec: bool,
 
     /// Ceph client name, without the "client." prefix
     #[arg(long)]
@@ -80,7 +89,8 @@ struct Opt {
     run_as_uid: u32,
     #[arg(long)]
     run_as_gid: u32,
-    /// User ID the router must have
+    /// User ID the router must have. If that is not root, the placeholder and the
+    /// socket are given to that user
     #[arg(long, default_value_t = 0)]
     peer_uid: u32,
 
@@ -328,6 +338,13 @@ fn run(opt: Opt) -> Fallible<()> {
     // Privileged work first, while there is only one thread.
     let key = read_key(&opt.keyring, &opt.id)?;
     let listener = bind(&opt.placeholder)?;
+    if opt.peer_uid != 0 {
+        // A router without root's rights knows a placeholder by its owner.
+        for path in [opt.placeholder.join(SOCKET_NAME), opt.placeholder.clone()] {
+            std::os::unix::fs::lchown(&path, Some(opt.peer_uid), None)
+                .map_err(|e| format!("cannot give away {}: {e}", path.display()))?;
+        }
+    }
     if let Some(path) = &opt.report {
         outcome::report_to(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     }
@@ -369,8 +386,10 @@ fn run(opt: Opt) -> Fallible<()> {
     if let Some(path) = &opt.path {
         (root, above) = serve::descend(root, path)?;
     }
+    let flags = MountFlags { nosuid: opt.nosuid, nodev: opt.nodev, noexec: opt.noexec };
+    let view = serve::View { read_only: opt.read_only, flags, show: opt.show };
     let broker = Arc::new(
-        serve::Broker::new(mount, (root, above), opt.read_only, opt.uid, groups, limits, opt.show)
+        serve::Broker::new(mount, (root, above), view, opt.uid, groups, limits)
             .map_err(ceph("cannot open the root directory"))?,
     );
     mounted();
@@ -412,6 +431,8 @@ fn run(opt: Opt) -> Fallible<()> {
         lanes: opt.lanes as u32,
         cache_timeout_ms: opt.cache_timeout_ms,
         direct_io: opt.direct_io,
+        gid: opt.gid,
+        groups: opt.groups.clone(),
     };
     let fds: Vec<_> = theirs.iter().map(AsRawFd::as_raw_fd).collect();
     sock::send(&control, &hello, &fds).map_err(io)?;

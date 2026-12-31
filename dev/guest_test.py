@@ -16,6 +16,8 @@ import traceback
 S = "/staging"
 HOME = S + "/alice"
 JOB = 1001
+# Whether the container runs as root, and not as the job's user.
+ROOT = os.path.exists("/root-container")
 TESTS = []
 
 
@@ -256,17 +258,132 @@ def files_from_the_image_can_be_changed():
 def guest_root_cannot_make_devices_on_the_host():
     for kind, dev in ((stat.S_IFBLK, os.makedev(8, 0)), (stat.S_IFCHR, os.makedev(1, 3))):
         fails([errno.EPERM], os.mknod, "/scratch/dev", kind | 0o666, dev)
+        fails([errno.EPERM], os.mknod, "/image/dev", kind | 0o666, dev)
     os.mkfifo("/scratch/fifo")
     os.unlink("/scratch/fifo")
     # What installing packages as root needs still works.
-    with open("/scratch/owned", "w") as f:
+    for d in ("/image", "/scratch") if ROOT else ("/image",):
+        owned = d + "/owned"
+        with open(owned, "w") as f:
+            f.write("x")
+        os.chown(owned, 22222, 33333)
+        os.chmod(owned, 0o4700)
+        s = os.stat(owned)
+        assert (s.st_uid, s.st_gid, s.st_mode & 0o7777) == (22222, 33333, 0o4700)
+        assert open(owned).read() == "x"
+        os.unlink(owned)
+
+
+@test
+def home_directory_on_nfs():
+    H = "/home"
+    if ROOT:
+        # The server gives root no rights.
+        fails([errno.EACCES], os.listdir, H)
+        return
+
+    def work():
+        os.environ["HOME"] = H
+        os.chdir(H)
+        git = "git -c user.name=t -c user.email=t@example.com"
+        sh(f"mkdir r && cd r && {git} init -q . && seq 1 2000 > f && {git} add f && {git} commit -qm one && {git} fsck --strict")
+        data = os.urandom(3_000_001)
+        with open("data", "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        with open("data", "r+b") as f, mmap.mmap(f.fileno(), 0) as m:
+            assert m[:] == data
+        os.truncate("data", 1000)
+        fd = os.open("read-only", os.O_RDWR | os.O_CREAT, 0o444)
+        os.write(fd, b"written")
+        os.ftruncate(fd, 3)
+        os.close(fd)
+        assert open("read-only").read() == "wri"
+        os.rename("data", "renamed")
+        os.link("renamed", "hard")
+        os.symlink("renamed", "soft")
+        os.mkfifo("fifo")
+        os.mkdir("dir", 0o700)
+        os.chmod("hard", 0o600)
+        os.utime("hard", ns=(5, 7))
+        assert (os.stat("soft").st_mtime_ns, os.stat("soft").st_nlink) == (7, 2)
+        with open("open", "w+b") as f:
+            f.write(b"still here")
+            f.flush()
+            os.unlink("open")
+            f.seek(0)
+            assert f.read() == b"still here"
+        import sqlite3
+        db = sqlite3.connect("db")
+        db.execute("create table t (x)")
+        db.executemany("insert into t values (?)", [(i,) for i in range(1000)])
+        db.commit()
+        assert db.execute("select sum(x) from t").fetchone() == (499500,)
+        fails([errno.EPERM], os.chown, "dir", 0, 0)
+    as_user(JOB, work)
+    # Whoever the guest says is asking, it is the job's user.
+    with open(H + "/by-root", "w") as f:
         f.write("x")
-    os.chown("/scratch/owned", 22222, 33333)
-    os.chmod("/scratch/owned", 0o4700)
-    s = os.stat("/scratch/owned")
-    assert (s.st_uid, s.st_gid, s.st_mode & 0o7777) == (22222, 33333, 0o4700)
-    assert open("/scratch/owned").read() == "x"
-    os.unlink("/scratch/owned")
+    assert os.stat(H + "/by-root").st_uid == JOB
+
+
+@test
+def data_on_a_filesystem_of_the_host():
+    D = "/data"
+    assert open(D + "/public").read() == "public"
+    assert open(D + "/group").read() == "group"
+    if ROOT:
+        assert open(D + "/private").read() == "private"
+    else:
+        fails([errno.EACCES], open, D + "/private")
+    fails([errno.EROFS, errno.EACCES], open, D + "/new", "w")
+    fails([errno.EROFS, errno.EACCES], os.unlink, D + "/public")
+
+
+@test
+def mount_flags_of_the_host():
+    def who(program):
+        return subprocess.run([program, "-u"], capture_output=True, text=True, check=True).stdout.strip()
+
+    def work():
+        # Without nosuid, this makes its user root.
+        assert who("/scratch/id") == "0"
+        assert who("/data/id") == str(JOB)
+        assert os.stat("/data/id").st_mode & 0o7777 == 0o755
+        fails([errno.ENXIO, errno.ENODEV, errno.EACCES], open, "/data/null")
+    if not ROOT:
+        as_user(JOB, work)
+
+
+@test
+def volume_without_programs():
+    path = "/projects/hers/script"
+
+    def work():
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\necho ran\n")
+        os.chmod(path, 0o755)
+        assert os.stat(path).st_mode & 0o7777 == 0o644
+        fails([errno.EACCES], subprocess.run, [path])
+        assert subprocess.run(["sh", path], capture_output=True).stdout == b"ran\n"
+    as_user(JOB, work)
+    fails([errno.EACCES], subprocess.run, [path])
+    os.unlink(path)
+
+
+@test
+def guest_root_is_the_job_user_in_scratch():
+    if ROOT:
+        return
+    path = "/scratch/by-root"
+    with open(path, "w") as f:
+        f.write("x")
+    s = os.stat(path)
+    assert (s.st_uid, s.st_gid) == (JOB, JOB)
+    fails([errno.EPERM], os.chown, path, 0, 0)
+    os.chown(path, JOB, 2000)
+    os.unlink(path)
 
 
 @test

@@ -3,6 +3,10 @@
 
 #![allow(dead_code)]
 
+#[path = "../src/ids.rs"]
+mod ids;
+#[path = "../src/job.rs"]
+mod job;
 #[path = "../src/mux.rs"]
 mod mux;
 
@@ -45,9 +49,13 @@ fn setup(name: &str) -> (Share, Mux) {
     std::fs::write(root.join("probe"), "").unwrap();
     let root_dir = root.to_str().unwrap().to_string();
     let cfg = Config { root_dir, guest_fd_limit: 10_000, announce_submounts: true, ..Default::default() };
-    let m = mux::Mux::new(PassthroughFs::new(cfg).unwrap(), root.clone(), false, true, false);
+    let m = mux::Mux::new(PassthroughFs::new(cfg).unwrap(), None, root.clone(), false, true, false, no_ids());
     m.init(FsOptions::all()).unwrap();
     (Share(root), m)
+}
+
+fn no_ids() -> ids::Ids {
+    ids::Ids::new((None, None), vec![], vec![]).unwrap()
 }
 
 fn ctx() -> Context {

@@ -62,7 +62,7 @@ file(b"/shared/bob-open/acl-other", b"for 3333", 0o600, 1002, 2000)
 acl(b"/shared/bob-open/acl-other", 6, 0, 6, {3333: 6})
 file(b"/shared/bob-open/acl-alice", b"for alice", 0o600, 1002, 1002)
 acl(b"/shared/bob-open/acl-alice", 6, 0, 4, {1001: 4})
-for name in (b"tool", b"tool2"):
+for name in (b"tool", b"tool2", b"tool3"):
     file(b"/shared/project/" + name, b"#!/bin/sh", 0o6775, 1002, 2000)
 file(b"/shared/bob-open/tool", b"#!/bin/sh", 0o6755, 1002, 1002)
 # Reachable only through a directory that others may not enter.

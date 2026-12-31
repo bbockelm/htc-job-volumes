@@ -16,7 +16,7 @@ pub mod sock;
 
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// Name of the broker's socket inside the placeholder directory.
 pub const SOCKET_NAME: &str = ".cephfs-broker.sock";
 /// Shared buffer per lane; matches virtiofsd's largest read or write.
@@ -49,6 +49,9 @@ pub struct Hello {
     pub cache_timeout_ms: u32,
     /// Bypass the guest page cache.
     pub direct_io: bool,
+    /// The group that the job's files get, and the others the job is in.
+    pub gid: u32,
+    pub groups: Vec<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq)]
@@ -150,6 +153,44 @@ pub enum Request {
     Syncfs,
 }
 
+/// Like the mount flags of the same names. The guest cannot be given those for a
+/// single volume, so it is shown files that have nothing for them to forbid.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MountFlags {
+    pub nosuid: bool,
+    pub nodev: bool,
+    pub noexec: bool,
+}
+
+const FILE_TYPE: u32 = 0o170000;
+const REGULAR: u32 = 0o100000;
+const EXEC: u32 = 0o111;
+
+impl MountFlags {
+    /// The mode to show for a file. A directory's bits mean other things.
+    pub fn mode(self, mode: u32) -> u32 {
+        if mode & FILE_TYPE != REGULAR {
+            return mode;
+        }
+        mode & !(if self.nosuid { 0o6000 } else { 0 }) & !(if self.noexec { EXEC } else { 0 })
+    }
+
+    pub fn rdev(self, rdev: u32) -> u32 {
+        if self.nodev { 0 } else { rdev }
+    }
+
+    /// The mode to set when the guest asks for `wanted` and the file has `now`.
+    /// Programs work from the mode they see, so they would take away execute
+    /// permission without meaning to. It stays for those who can still read.
+    pub fn wanted(self, now: u32, wanted: u32) -> u32 {
+        if self.noexec && now & FILE_TYPE == REGULAR {
+            wanted | (now & EXEC & (wanted >> 2))
+        } else {
+            wanted
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Reply {
     Ok,
@@ -167,4 +208,26 @@ pub enum Reply {
 /// Space one entry takes in a FUSE readdir reply.
 pub fn dirent_size(name_len: usize) -> u32 {
     ((24 + name_len + 7) & !7) as u32
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use super::MountFlags;
+
+    #[test]
+    fn flags_hide_what_they_forbid() {
+        let none = MountFlags::default();
+        let nosuid = MountFlags { nosuid: true, ..none };
+        let noexec = MountFlags { noexec: true, ..none };
+        assert_eq!(none.mode(0o106755), 0o106755);
+        assert_eq!((nosuid.mode(0o106755), noexec.mode(0o106755)), (0o100755, 0o106644));
+        // Directories need theirs.
+        assert_eq!((nosuid.mode(0o42775), noexec.mode(0o42775)), (0o42775, 0o42775));
+        assert_eq!((none.rdev(5), MountFlags { nodev: true, ..none }.rdev(5)), (5, 0));
+        // chmod g+w, chmod 600, chmod +x
+        for (now, wanted, set) in [(0o100755, 0o664, 0o775), (0o100755, 0o600, 0o700), (0o100644, 0o755, 0o755)] {
+            assert_eq!(noexec.wanted(now, wanted), set, "{now:o} {wanted:o}");
+            assert_eq!(nosuid.wanted(now, wanted), wanted);
+        }
+    }
 }

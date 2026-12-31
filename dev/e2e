@@ -4,4 +4,5 @@ set -e
 cargo build --workspace
 dev/ceph-start
 python3 dev/populate.py
+if [ "$1" = --user-router ]; then exec python3 dev/user_router.py; fi
 python3 dev/e2e.py "$@"

@@ -40,7 +40,6 @@ struct User {
 /// Everything the broker can do without. It also confines itself, but only once
 /// it has read the key and opened its socket.
 const SANDBOX: &[&str] = &[
-    "CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_READ_SEARCH",
     "DevicePolicy=closed",
     "KeyringMode=private",
     "LockPersonality=yes",
@@ -140,6 +139,18 @@ fn look_up(name: &str) -> Fallible<User> {
     Ok(User { uid: pw.pw_uid, gid: pw.pw_gid, groups })
 }
 
+/// The user that the router runs as: a name or a number.
+fn peer(value: &str) -> Fallible<u32> {
+    if value.starts_with(|c: char| c.is_ascii_digit()) {
+        // The highest one stands for no user.
+        return match value.parse() {
+            Ok(uid) if uid != u32::MAX => Ok(uid),
+            _ => Err(format!("option peer_uid must be a user or its number, not {value:?}")),
+        };
+    }
+    Ok(look_up(value)?.uid)
+}
+
 impl Volumes {
     pub fn new(opt: Opt) -> Fallible<Volumes> {
         mkdir(&opt.state, 0o700)?;
@@ -173,7 +184,7 @@ impl Volumes {
     pub fn create(&self, name: &str, opts: &HashMap<String, String>) -> Fallible<()> {
         let dir = self.dir(name)?;
         for key in opts.keys() {
-            if !["share", "user", "path", "show", "read_only", "htcondor"].contains(&key.as_str()) {
+            if !["share", "user", "path", "show", "read_only", "nosuid", "nodev", "noexec", "peer_uid", "htcondor"].contains(&key.as_str()) {
                 return Err(format!("unknown option {key}"));
             }
         }
@@ -182,7 +193,7 @@ impl Volumes {
                 return Err(format!("option {key} is required"));
             }
         }
-        for key in ["read_only", "htcondor"] {
+        for key in ["read_only", "nosuid", "nodev", "noexec", "htcondor"] {
             if opts.get(key).is_some_and(|v| v != "true" && v != "false") {
                 return Err(format!("option {key} must be true or false"));
             }
@@ -196,6 +207,7 @@ impl Volumes {
         // Report mistakes now rather than when the container starts.
         config::share(&self.opt.config, &opts["share"])?;
         look_up(&opts["user"])?;
+        opts.get("peer_uid").map(|v| peer(v)).transpose()?;
 
         let _busy = self.claim(name)?;
         if self.active(name)? {
@@ -297,6 +309,10 @@ impl Volumes {
             "--property=LimitNOFILE=524288".into(),
             format!("--property=ReadWritePaths={} {}", mnt.display(), report.display()),
         ];
+        let peer = opts.get("peer_uid").map_or(Ok(0), |v| peer(v))?;
+        // The last is to give the socket away.
+        let chown = if peer == 0 { "" } else { " CAP_CHOWN" };
+        args.push(format!("--property=CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_READ_SEARCH{chown}"));
         args.extend(SANDBOX.iter().map(|p| format!("--property={p}")));
         if !in_home(&share.keyring) && !share.conf.as_deref().is_some_and(in_home) {
             args.push("--property=ProtectHome=yes".into());
@@ -321,6 +337,9 @@ impl Volumes {
             let groups: Vec<_> = user.groups.iter().map(u32::to_string).collect();
             arg("groups", &groups.join(","));
         }
+        if peer != 0 {
+            arg("peer-uid", &peer.to_string());
+        }
         arg("id", &share.client);
         arg("keyring", &share.keyring);
         if let Some(conf) = &share.conf {
@@ -339,8 +358,12 @@ impl Volumes {
         }
         arg("run-as-uid", &run_as.uid.to_string());
         arg("run-as-gid", &run_as.gid.to_string());
-        if opts.get("read_only").is_some_and(|v| v == "true") {
-            args.push("--read-only".into());
+        for (key, option) in
+            [("read_only", "--read-only"), ("nosuid", "--nosuid"), ("nodev", "--nodev"), ("noexec", "--noexec")]
+        {
+            if opts.get(key).is_some_and(|v| v == "true") {
+                args.push(option.into());
+            }
         }
 
         // A failed unit of this name may be left from an earlier attempt.

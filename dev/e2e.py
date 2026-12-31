@@ -4,6 +4,7 @@
 Needs a running cluster (dev/ceph-start, dev/populate.py).
 """
 import glob
+import json
 import os
 import platform
 import shutil
@@ -15,7 +16,11 @@ import sys
 import tempfile
 import time
 
+from nfs import Nfs
+
 XATTR = "--xattr" in sys.argv
+# The container runs as root, so everything in its volumes is done as root.
+ROOT = "--root-container" in sys.argv
 # As on a host that does not let the router use a user namespace.
 NO_USERNS = "--no-userns" in sys.argv
 # The brokers can keep hardly any file open, and have to find them again.
@@ -31,6 +36,7 @@ subprocess.run(["mount", "--bind", share, share], check=True)
 subprocess.run(["mount", "--make-shared", share], check=True)
 cid = "c" * 64
 procs = []
+nfs = None
 if NO_USERNS:
     subprocess.run(["mount", "--bind", "/dev/null", "/proc/kcore"], check=True)
 
@@ -93,6 +99,8 @@ mount --bind /mnt/{cid}-2222222222222222-staging $r/staging
 mount --bind /mnt/{cid}-3333333333333333-readonly $r/readonly
 mount --bind /mnt/{cid}-4444444444444444-mine $r/mine
 mount --bind /mnt/{cid}-5555555555555555-projects $r/projects
+mount --bind /mnt/{cid}-6666666666666666-home $r/home
+mount --bind /mnt/{cid}-7777777777777777-data $r/data
 mount --bind /dev $r/dev; mount --bind /proc $r/proc; mount -t tmpfs tmp $r/tmp
 chroot $r /usr/bin/env PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin python3 /guest_test.py
 sync
@@ -118,11 +126,13 @@ try:
     for name in ("deleted", "replaced", "changed", "dir/file"):
         with open(f"{rootfs}/image/{name}", "w") as f:
             f.write("image")
-    for d in ("dev", "proc", "tmp", "scratch", "staging", "readonly", "mine", "projects", "var"):
+    for d in ("dev", "proc", "tmp", "scratch", "staging", "readonly", "mine", "projects", "home", "data", "var"):
         os.mkdir(f"{rootfs}/{d}")
     shutil.copy(HERE + "/guest_test.py", rootfs)
     if XATTR:
         open(rootfs + "/xattr", "w").close()
+    if ROOT:
+        open(rootfs + "/root-container", "w").close()
     # What the guest must not find.
     host_files = [f"{d}/e2e-host-file" for d in ("", "/tmp", "/root", "/var", top)]
     for path in host_files:
@@ -134,10 +144,28 @@ try:
     os.mkdir(scratch)
     os.chown(scratch, 1001, 1001)
 
+    nfs = Nfs(top, {"alice": 1001, "bob": 1002})
+    # Shared data on a filesystem of the host's, as from a read-only disk image.
+    data = top + "/data"
+    os.mkdir(data)
+    run("mount", "-t", "tmpfs", "-o", "nosuid,nodev", "tmpfs", data)
+    for name, uid, mode in (("public", 0, 0o644), ("private", 1002, 0o600), ("group", 1002, 0o640)):
+        with open(f"{data}/{name}", "w") as f:
+            f.write(name)
+        os.chown(f"{data}/{name}", uid, 2000 if name == "group" else uid)
+        os.chmod(f"{data}/{name}", mode)
+    # Programs that make their user root, and the same where nothing forbids it.
+    for d in (data, scratch):
+        shutil.copy("/usr/bin/id", d + "/id")
+        os.chmod(d + "/id", 0o4755)
+    os.mknod(data + "/null", stat.S_IFCHR | 0o666, os.makedev(1, 3))
+    os.chmod(data + "/null", 0o666)
+    run("mount", "-o", "remount,bind,ro,nosuid,nodev", data)
+
     rw, holder = broker("staging")
     ro, ro_holder = broker("readonly", "--read-only")
     mine, mine_holder = broker("mine", "--path", "alice")
-    projects, projects_holder = broker("projects", "--root", "/projects", "--show", "user+group")
+    projects, projects_holder = broker("projects", "--root", "/projects", "--show", "user+group", "--nosuid", "--noexec")
     # As Docker does it: the image below, and what the container changes above.
     layer = top + "/layer"
     os.mkdir(layer)
@@ -154,10 +182,16 @@ try:
     listener.bind(sock_path)
     listener.listen(1)
     fd = listener.fileno()
+    # containerd starts Kata, and Kata its daemons, in the container's bundle.
+    bundle = f"{top}/bundles/{cid}"
+    os.makedirs(bundle)
+    user = {"uid": 0, "gid": 0} if ROOT else {"uid": 1001, "gid": 1001, "additionalGids": [1001, 2000]}
+    with open(bundle + "/config.json", "w") as f:
+        json.dump({"ociVersion": "1.2.0", "process": {"user": user}, "mounts": [{"source": data}]}, f)
     # Kata's arguments, plus its default extra ones and a larger thread pool.
     fsd = subprocess.Popen(
         [BIN + "/virtiofsd-ceph", "--cache=auto", "--shared-dir=" + share, f"--fd={fd}",
-         "--thread-pool-size=256", "--announce-submounts", *(["--xattr"] if XATTR else [])], pass_fds=[fd])
+         "--thread-pool-size=256", "--announce-submounts", *(["--xattr"] if XATTR else [])], pass_fds=[fd], cwd=bundle)
     procs.append(fsd)
     listener.close()
     time.sleep(1)
@@ -166,6 +200,9 @@ try:
     bind(ro_holder, cid + "-3333333333333333-readonly")
     bind(mine_holder, cid + "-4444444444444444-mine")
     bind(projects_holder, cid + "-5555555555555555-projects")
+    bind(nfs.mnt + "/alice", cid + "-6666666666666666-home")
+    # Kata makes a volume read-only this way, which drops its other flags.
+    run("mount", "-o", "remount,bind,ro,suid,dev", bind(data, cid + "-7777777777777777-data"))
 
     kernel, image = initramfs()
     arm = platform.machine() == "aarch64"
@@ -219,6 +256,11 @@ try:
     assert stat.S_ISCHR(os.lstat(layer + "/upper/image/deleted").st_mode), "no whiteout"
     print("HOST ok the image is untouched")
 
+    made = {n: os.lstat(f"{nfs.export}/alice/{n}") for n in os.listdir(nfs.export + "/alice")}
+    assert bool(made) != ROOT, made
+    assert all((s.st_uid, s.st_gid) == (1001, 1001) for s in made.values()), made
+    print("HOST ok all in the home directory belongs to its user")
+
     import cephfs
     fs = cephfs.LibCephFS(conffile="/etc/ceph/ceph.conf", auth_id="admin", conf={"keyring": "/etc/ceph/ceph.client.admin.keyring"})
     fs.mount()
@@ -231,4 +273,7 @@ finally:
     for p in procs:
         if p.poll() is None:
             p.kill()
+    if nfs:
+        subprocess.run(["umount", "-l", f"{share}/{cid}-6666666666666666-home"], stderr=subprocess.DEVNULL)
+        nfs.stop()
     subprocess.run(f"grep -o ' {top}[^ ]*' /proc/mounts | sort -r | xargs -r umount -l", shell=True)

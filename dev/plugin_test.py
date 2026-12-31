@@ -242,6 +242,24 @@ def test_show():
     wait("broker gone", lambda: gone("s1"))
 
 
+def test_router_of_the_user():
+    for i, peer in enumerate(("alice", "1001")):
+        name = f"p{i}"
+        create("c1", name, "share=SHARED", "user=alice", f"peer_uid={peer}")
+        run("docker", "start", "c1")
+        mnt = f"{STATE}/{name}/mnt"
+        for path in (mnt, mnt + "/.cephfs-broker.sock"):
+            assert os.lstat(path).st_uid == 1001, path
+        code = ("import os, socket, sys\nos.chdir(sys.argv[1]); os.setgroups([]); os.setgid(1001); os.setuid(int(sys.argv[2]))\n"
+                "s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET); s.connect('.cephfs-broker.sock')\n"
+                "assert s.recvmsg(65536, 65536)[0], 'no greeting'")
+        for uid, works in (("0", False), ("1001", True)):
+            got = subprocess.run([sys.executable, "-c", code, mnt, uid], capture_output=True, text=True)
+            assert (got.returncode == 0) == works, (uid, got.stderr)
+        run("docker", "rm", "-f", "c1")
+        wait("broker gone", lambda: gone(name))
+
+
 def test_several_at_once():
     names = [f"m{i}" for i in range(4)]
     for n in names:
@@ -271,6 +289,9 @@ def test_mistakes_are_explained():
         (["share=SHARED", "user=alice", "root=/"], "unknown option root"),
         (["share=SHARED", "user=alice", "path=../outside"], "option path must name a directory below the share"),
         (["share=SHARED", "user=alice", "show=all"], "option show must be user, group, or world"),
+        (["share=SHARED", "user=alice", "peer_uid=nobody-here"], "there is no user nobody-here"),
+        (["share=SHARED", "user=alice", "peer_uid=4294967295"], "option peer_uid must be"),
+        (["share=SHARED", "user=alice", "nosuid=1"], "option nosuid must be true or false"),
         (["share=TYPO", "user=alice"], "TYPO_READAHEAD_MB must be a positive whole number"),
     ]:
         out = create("bad", "bad", *opts, ok=False)
@@ -292,10 +313,11 @@ def test_mistakes_are_explained():
 
 
 def test_plugin_restart_leaves_containers_alone():
-    create("c1", "v3", "share=SHARED", "user=alice", "read_only=true")
+    create("c1", "v3", "share=SHARED", "user=alice", "read_only=true", "nosuid=true", "nodev=true", "noexec=true")
     run("docker", "start", "c1")
     vm = router("v3")
-    assert "--read-only" in process("v3")[0]
+    for flag in ("--read-only", "--nosuid", "--nodev", "--noexec"):
+        assert flag in process("v3")[0], flag
     run("systemctl", "restart", "cephfs-volume-plugin.service")
     assert state("v3") == "active"
     run("docker", "rm", "-f", "c1")

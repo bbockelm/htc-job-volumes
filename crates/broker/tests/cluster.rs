@@ -1246,3 +1246,42 @@ fn gives_up_when_no_router_comes() {
     drop(client);
     assert!(broker.wait());
 }
+
+#[test]
+#[ignore = "needs a cluster"]
+fn mount_flags_hide_what_they_forbid() {
+    let mode = |c: &Client, node| {
+        let Reply::Attr(a) = c.call(&Request::Getattr { node }).unwrap() else { panic!() };
+        a.mode
+    };
+    let chmod = |c: &Client, node, mode| {
+        let set = SetAttr { valid: SET_MODE, mode, ..Default::default() };
+        let Reply::Attr(a) = c.call(&Request::Setattr { node, set, fh: None }).unwrap() else { panic!() };
+        a.mode & 0o7777
+    };
+    let plain = Broker::start(ALICE, &["--groups", PROJECT]);
+    let plain = plain.connect();
+    let flagged = Broker::start(ALICE, &["--groups", PROJECT, "--nosuid", "--nodev", "--noexec"]);
+    let flagged = flagged.connect();
+    assert_eq!(mode(&plain, plain.walk("bob-open/tool")), 0o106755);
+    assert_eq!(mode(&flagged, flagged.walk("bob-open/tool")), 0o100644);
+    // Directories are as they were.
+    assert_eq!(mode(&flagged, flagged.walk("project")), 0o42770);
+
+    let home = flagged.walk("alice");
+    flagged.put(home, "flagged", b"x");
+    let (seen, real) = (flagged.walk("alice/flagged"), plain.walk("alice/flagged"));
+    assert_eq!((chmod(&flagged, seen, 0o755), mode(&plain, real)), (0o644, 0o100755));
+    // As "chmod g+w" would, from what it sees.
+    assert_eq!((chmod(&flagged, seen, 0o664), mode(&plain, real)), (0o664, 0o100775));
+    assert_eq!((chmod(&flagged, seen, 0o600), mode(&plain, real)), (0o600, 0o100700));
+
+    // The guest does not know that there is something to clear before it writes
+    // to a colleague's file.
+    let tool = flagged.walk("project/tool3");
+    let opened = flagged.call(&Request::Open { node: tool, flags: libc::O_WRONLY as u32 }).unwrap();
+    let Reply::Handle(fh) = opened else { panic!() };
+    flagged.call(&Request::Write { fh, off: 0, len: 1, append: false, delayed: false }).unwrap();
+    flagged.call(&Request::Fsync { fh, datasync: false }).unwrap();
+    assert_eq!(mode(&plain, plain.walk("project/tool3")) & 0o6000, 0);
+}

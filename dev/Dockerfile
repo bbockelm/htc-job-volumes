@@ -14,3 +14,5 @@ RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal -c clippy -c 
 WORKDIR /work
 # Used by the tests to lay out directories as root.
 RUN apt-get update && apt-get install -y --no-install-recommends python3-cephfs && rm -rf /var/lib/apt/lists/*
+# Home directories for the guest, from an NFS server that does not trust root.
+RUN apt-get update && apt-get install -y --no-install-recommends nfs-kernel-server nfs-common && rm -rf /var/lib/apt/lists/*

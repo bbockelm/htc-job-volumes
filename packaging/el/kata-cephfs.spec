@@ -2,7 +2,7 @@
 %global kataconf %{_sysconfdir}/kata-containers/runtime-rs/config.d
 
 Name:           kata-cephfs
-Version:        0.2.6
+Version:        0.2.7
 Release:        1%{?dist}
 Summary:        CephFS volumes for Kata Containers through per-job libcephfs brokers
 License:        Apache-2.0 AND BSD-3-Clause
@@ -70,6 +70,12 @@ install -D -m 0644 packaging/el/sysusers.conf %{buildroot}%{_sysusersdir}/%{name
 %{_sysusersdir}/%{name}.conf
 
 %changelog
+* Thu Dec 31 2026 kata-cephfs maintainers - 0.2.7-1
+- Work on a container's other volumes as the user it runs as, not as root
+- Add the nosuid, nodev and noexec options, and follow them on other volumes
+- Work with a virtiofsd-ceph that runs as the job's user: add the peer_uid
+  option, and translate the owners of files in CephFS as in other directories
+
 * Thu Dec 31 2026 kata-cephfs maintainers - 0.2.6-1
 - Close files that were not used lately instead of failing at a million
 - MAX_FILES sets how many stay open

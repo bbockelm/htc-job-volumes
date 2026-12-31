@@ -1,5 +1,7 @@
 """Runs in the Enterprise Linux container of dev/htcondor-test."""
-import glob, json, os, re, socket, subprocess, sys, time
+import glob, json, os, re, shlex, socket, subprocess, sys, time
+
+from nfs import Nfs
 
 KATA = os.path.exists("/tmp/kata.rpm")
 JOBS = "/home/alice"
@@ -55,6 +57,10 @@ def configure():
     # KVM inside a VM cannot do --cpus, and without Kata there is no such runtime.
     readme, m = re.subn(r"^(DOCKER_EXTRA_ARGUMENTS = .*?) --runtime=\S+ --cpus=4$", r"\1 " + ("--runtime=io.containerd.kata.v2" if KATA else ""), readme, flags=re.M)
     assert (n, m) == (1, 1), readme
+    # The home directories.
+    create = re.search(r"^docker volume create .*$", text, re.M)[0]
+    assert "nfs.example.org" in create and "device=:/home" in create, create
+    run(*shlex.split(create.replace("nfs.example.org", "127.0.0.1").replace("nosuid", "nosuid,soft").replace(":/home", ":/")))
     with open("/etc/condor/config.d/50-test", "w") as f:
         f.write("""use role : personal
 CONDOR_HOST = $(IP_ADDRESS)
@@ -71,6 +77,8 @@ SYSTEM_PERIODIC_HOLD_NAMES =
 DOCKER_VOLUMES =
 DOCKER_MOUNT_VOLUMES =
 DOCKER_EXTRA_ARGUMENTS =
+HasReference = True
+STARTD_ATTRS = $(STARTD_ATTRS) HasReference
 """ + readme)
 
 
@@ -145,6 +153,11 @@ with open("/etc/kata-cephfs.conf", "a") as f:
                 f"{share}_CEPH_KEYRING = /etc/ceph/ceph.client.admin.keyring\n")
 run("systemctl", "enable", "--now", "cephfs-volume-plugin.socket")
 run("docker", "pull", "-q", "busybox")
+os.makedirs("/tmp/nfs")
+nfs = Nfs("/tmp/nfs", {"alice": 1001, "bob": 1002})
+os.makedirs("/srv/reference")
+with open("/srv/reference/genome", "w") as f:
+    f.write("reference")
 configure()
 run("systemctl", "restart", "condor")
 wait("a slot with Docker", lambda: run("condor_status", "-const", "HasDocker", "-af", "Name", ok=False).startswith("slot"))
@@ -152,7 +165,8 @@ print(run("condor_version").splitlines()[0], "with Kata" if KATA else "without K
 
 # A job for which all goes well.
 use = f"cat {HERS}/input > result && echo written > {HERS}/output && ls /projects > projects && cat projects" if KATA else "sleep 4; echo fine > result"
-good = submit("good", f"{use}; id -u")
+home = "ls /home > /home/alice/homes; cat /reference/genome > /home/alice/copy; touch /reference/x || echo kept > /home/alice/kept"
+good = submit("good", f"{home}; {use}; id -u")
 unit = started(good)
 args = open(f"/proc/{pid(unit)}/cmdline").read().split("\0")
 check("the broker serves the user's own directory", (True, True, True), tuple(a in args for a in ("--uid=1001", "--root=/staging", "--path=a/alice")))
@@ -163,8 +177,12 @@ check("the job succeeds at the first attempt", (4, 0, 1), (end["JobStatus"], end
 check("results come back", "from CephFS" if KATA else "fine", open(f"{JOBS}/good/result").read().strip())
 said = open(f"{JOBS}/good/out").read().split()
 check("the job runs as its owner", "1001", said[-1])
+check("the job has its user's home directory only", "alice", run("cat", nfs.mnt + "/alice/homes", user="alice"))
+check("the job reads shared data", "reference", run("cat", nfs.mnt + "/alice/copy", user="alice"))
+check("shared data is read-only", "kept", run("cat", nfs.mnt + "/alice/kept", user="alice"))
+check("files on NFS belong to the user", {1001}, {os.lstat(f"{nfs.export}/alice/{n}").st_uid for n in os.listdir(nfs.export + "/alice")})
 if KATA:
-    check("the job sees only the user's projects", ["hers", "link", "ours"], sorted(said[:-1]))
+    check("the job sees only the user's projects", ["hers", "ours"], sorted(said[:-1]))
 
 # The broker dies, and the job neither notices nor cares.
 bad = submit("bad", "echo attempt; sleep 6; echo done > result; exit 0")
@@ -179,9 +197,13 @@ check("the second attempt counts", (4, 0, 2, "done"), (end["JobStatus"], end.get
 
 # It happens every time.
 worse = submit("worse", "sleep 6; echo done > result")
-for attempt in (1, 2):
+for attempt in range(1, 7):
     os.kill(pid(started(worse, attempt)), 9)
     wait(f"eviction {attempt}", lambda: ad(worse).get("NumVacatesByReason", {}).get("StarterError") == attempt)
+    # The job may start again before the schedd looks at it.
+    after = wait("a hold or a new start", lambda: (a := ad(worse)) and (a["JobStatus"] == 5 or a["NumShadowStarts"] > attempt) and a)
+    if after["JobStatus"] == 5:
+        break
 end = done(worse)
 print(end.get("HoldReason"))
 check("the job is held in the end", (5, True), (end["JobStatus"], "Failed too often on execution points" in end.get("HoldReason", "") and "its broker died" in end["HoldReason"]))
@@ -190,4 +212,6 @@ for s in vms:
 wait("volumes gone", lambda: not os.listdir("/run/kata-cephfs/volumes"))
 prune = re.search(r"^docker container prune .*$", open("/tmp/README.md").read(), re.M)[0].replace("1h", "0s")
 run(*prune.split())
-check("nothing is left behind", ("", ""), (run("docker", "ps", "-aq"), run("docker", "volume", "ls", "-q")))
+check("nothing is left behind", ("", "nfs_home"), (run("docker", "ps", "-aq"), run("docker", "volume", "ls", "-q")))
+run("docker", "volume", "rm", "nfs_home")
+nfs.stop()

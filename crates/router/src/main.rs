@@ -3,10 +3,12 @@
 // SPDX-License-Identifier: (Apache-2.0 AND BSD-3-Clause)
 
 // Based on virtiofsd 1.15.0's main.rs. Changes: the filesystem is wrapped in
-// `Mux`, the seccomp filter is ours, it runs in a user namespace with fewer
+// `Mux`, volumes are served as the container's user, the seccomp filter is ours, it runs in a user namespace with fewer
 // capabilities and without file handles, --writeback is refused, and live
 // migration is not offered.
 
+mod ids;
+mod job;
 mod mux;
 mod seccomp;
 mod userns;
@@ -251,6 +253,11 @@ struct Opt {
     /// allows it, "never" does not
     #[arg(long = "user-namespace", default_value = "auto", value_parser = ["auto", "never"])]
     user_namespace: String,
+
+    /// Who works on the container's volumes: "auto" is the user that the container runs as, "root"
+    /// is root, as in virtiofsd
+    #[arg(long = "volume-user", default_value = "auto", value_parser = ["auto", "root"])]
+    volume_user: String,
 
     /// Modify the list of capabilities, e.g., --modcaps=+sys_admin:-chown
     #[arg(long)]
@@ -840,6 +847,24 @@ fn main() {
         warn!("File descriptor count limit is very small, leaving only {guest_fd_limit} file descriptors for the guest");
     }
 
+    let can_switch = unsafe { libc::geteuid() } == 0
+        && opt.uid_map.is_empty()
+        && opt.gid_map.is_empty()
+        && opt.translate_uid.is_empty()
+        && opt.translate_gid.is_empty()
+        && opt.inode_file_handles == InodeFileHandlesCommandLineMode::Never;
+    let job = if opt.volume_user == "auto" && can_switch {
+        job::Job::find(Path::new(".")).unwrap_or_else(|error| {
+            warn!("Working on volumes as root: cannot find the container's user: {error}");
+            None
+        })
+    } else {
+        None
+    };
+    if let Some(job) = &job {
+        info!("Working on volumes as user {}", job.uid);
+    }
+
     let can_leave_root = unsafe { libc::geteuid() } == 0
         && opt.sandbox == SandboxMode::Namespace
         && opt.uid_map.is_empty()
@@ -854,6 +879,18 @@ fn main() {
             Err(error) => warn!("Continuing without a user namespace: {error}"),
         }
     }
+
+    // The namespace that the sandbox will make, which has only these ids.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let limited = euid != 0 && opt.sandbox == SandboxMode::Namespace;
+    let own = |id| ids::Range { inside: id, outside: id, count: 1 };
+    let uids = opt.uid_map.iter().map(|m| ids::Range { inside: m.inside_uid, outside: m.outside_uid, count: m.count });
+    let gids = opt.gid_map.iter().map(|m| ids::Range { inside: m.inside_gid, outside: m.outside_gid, count: m.count });
+    let uids = if opt.uid_map.is_empty() { vec![own(euid)] } else { uids.collect() };
+    let gids = if opt.gid_map.is_empty() { vec![own(egid)] } else { gids.collect() };
+    let namespace = (limited.then_some(uids), limited.then_some(gids));
+    let ids = ids::Ids::new(namespace, opt.translate_uid.clone(), opt.translate_gid.clone())
+        .unwrap_or_else(|e| cannot_create(e));
 
     let mut sandbox = Sandbox::new(
         shared_dir.to_string(),
@@ -876,18 +913,22 @@ fn main() {
 
     let shared_root = std::path::PathBuf::from(sandbox.get_root_dir());
 
-    let fs_cfg = passthrough::Config {
+    let proc_self_fd = sandbox.get_proc_self_fd();
+    let mountinfo_fd = sandbox.get_mountinfo_fd();
+    let root_dir = sandbox.get_root_dir();
+    let inode_file_handles = opt.inode_file_handles.into();
+    let config = |proc_self_fd, mountinfo_fd| passthrough::Config {
         entry_timeout: timeout,
         attr_timeout: timeout,
-        cache_policy: opt.cache,
-        root_dir: sandbox.get_root_dir(),
-        mountinfo_prefix,
+        cache_policy: opt.cache.clone(),
+        root_dir: root_dir.clone(),
+        mountinfo_prefix: mountinfo_prefix.clone(),
         xattr,
-        xattrmap,
-        proc_sfd_rawfd: sandbox.get_proc_self_fd(),
-        proc_mountinfo_rawfd: sandbox.get_mountinfo_fd(),
+        xattrmap: xattrmap.clone(),
+        proc_sfd_rawfd: proc_self_fd,
+        proc_mountinfo_rawfd: mountinfo_fd,
         announce_submounts,
-        inode_file_handles: opt.inode_file_handles.into(),
+        inode_file_handles,
         readdirplus,
         writeback: opt.writeback,
         allow_direct_io: opt.allow_direct_io,
@@ -900,8 +941,8 @@ fn main() {
         migration_verify_handles: opt.migration_verify_handles,
         migration_confirm_paths: opt.migration_confirm_paths,
         migration_mode: opt.migration_mode,
-        uid_map: Some(opt.translate_uid),
-        gid_map: Some(opt.translate_gid),
+        uid_map: Some(opt.translate_uid.clone()),
+        gid_map: Some(opt.translate_gid.clone()),
         guest_fd_limit,
         ..Default::default()
     };
@@ -916,22 +957,33 @@ fn main() {
     // any sandbox (i.e. --sandbox=none) as unprivileged user
     let uid = unsafe { libc::geteuid() };
     if uid == 0 {
-        drop_capabilities(fs_cfg.inode_file_handles, opt.modcaps);
+        drop_capabilities(inode_file_handles, opt.modcaps);
     }
 
-    if opt.readonly {
-        let fs = PassthroughFsRo::new(fs_cfg).unwrap_or_else(|e| {
-            error!("Failed to create internal filesystem representation: {e}");
-            process::exit(1);
-        });
-        run_generic_fs(mux::Mux::new(fs, shared_root.clone(), true, announce_submounts, xattr), listener, thread_pool_size, opt.tag);
-    } else {
-        let fs = PassthroughFs::new(fs_cfg).unwrap_or_else(|e| {
-            error!("Failed to create internal filesystem representation: {e}");
-            process::exit(1);
-        });
-        run_generic_fs(mux::Mux::new(fs, shared_root, false, announce_submounts, xattr), listener, thread_pool_size, opt.tag);
+    // The second one is only made if there is a user for it.
+    let mut configs = Vec::new();
+    if job.is_some() {
+        let copy = proc_self_fd.as_ref().map(std::fs::File::try_clone).transpose();
+        configs.push(config(copy.unwrap_or_else(|e| cannot_create(e)), None));
     }
+    configs.push(config(proc_self_fd, mountinfo_fd));
+
+    if opt.readonly {
+        let mut all = configs.into_iter().map(|c| PassthroughFsRo::new(c).unwrap_or_else(|e| cannot_create(e)));
+        let volumes = job.map(|job| (all.next().unwrap(), job));
+        let fs = mux::Mux::new(all.next().unwrap(), volumes, shared_root, true, announce_submounts, xattr, ids);
+        run_generic_fs(fs, listener, thread_pool_size, opt.tag);
+    } else {
+        let mut all = configs.into_iter().map(|c| PassthroughFs::new(c).unwrap_or_else(|e| cannot_create(e)));
+        let volumes = job.map(|job| (all.next().unwrap(), job));
+        let fs = mux::Mux::new(all.next().unwrap(), volumes, shared_root, false, announce_submounts, xattr, ids);
+        run_generic_fs(fs, listener, thread_pool_size, opt.tag);
+    }
+}
+
+fn cannot_create(e: std::io::Error) -> ! {
+    error!("Failed to create internal filesystem representation: {e}");
+    process::exit(1)
 }
 
 // Use a generic function for the main loop so we don't need to use Box<dyn FileSystem>

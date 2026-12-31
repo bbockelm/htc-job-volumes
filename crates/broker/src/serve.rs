@@ -117,13 +117,19 @@ pub struct Broker {
     names: [RwLock<()>; 64],
     handles: RwLock<Handles>,
     next: AtomicU64,
-    read_only: bool,
+    view: View,
     uid: u32,
     /// Every group the job is in.
     groups: Vec<u32>,
     limits: Limits,
+}
+
+/// How the job gets to see the directory.
+pub struct View {
+    pub read_only: bool,
+    pub flags: MountFlags,
     /// Without this, everything is visible.
-    show: Option<Show>,
+    pub show: Option<Show>,
 }
 
 /// Which entries of the root directory the job sees: those its user can read
@@ -246,13 +252,12 @@ impl Broker {
     pub fn new(
         mount: Arc<Mount>,
         (root, above): (Inode, Vec<Inode>),
-        read_only: bool,
+        view: View,
         uid: u32,
         groups: Vec<u32>,
         limits: Limits,
-        show: Option<Show>,
     ) -> Result<Self> {
-        if show.is_some() && root.in_snapshot() {
+        if view.show.is_some() && root.in_snapshot() {
             return err(libc::EINVAL);
         }
         let broker = Broker {
@@ -264,11 +269,10 @@ impl Broker {
             names: std::array::from_fn(|_| RwLock::default()),
             handles: RwLock::default(),
             next: AtomicU64::new(ROOT_NODE + 1),
-            read_only,
+            view,
             uid,
             groups,
             limits,
-            show,
         };
         broker.reset()?;
         Ok(broker)
@@ -338,7 +342,7 @@ impl Broker {
     /// A directory whose entries can change. Where some are hidden none can:
     /// the outcome would tell that they exist.
     fn changing(&self, id: u64) -> Result<Arc<Inode>> {
-        if id == ROOT_NODE && self.show.is_some() {
+        if id == ROOT_NODE && self.view.show.is_some() {
             return err(libc::EACCES);
         }
         self.parent(id)
@@ -348,7 +352,7 @@ impl Broker {
     /// of that directory would show the others.
     fn visible(&self, found: &Found) -> bool {
         let allows = |show: Show| !found.inode.in_snapshot() && show.allows(&found.attr, self.uid, &self.groups);
-        self.show.is_none_or(allows)
+        self.view.show.is_none_or(allows)
     }
 
     /// List a directory; `top` says that it is the root.
@@ -356,7 +360,7 @@ impl Broker {
         loop {
             let mut list = dir.read(off, max)?;
             let Some(last) = list.last().map(|e| e.off) else { return Ok(list) };
-            if top && self.show.is_some() {
+            if top && self.view.show.is_some() {
                 list.retain(|e| {
                     let find = |name| self.root.lookup(&component(name)?);
                     e.name == b"." || e.name == b".." || find(e.name.clone()).is_ok_and(|f| self.visible(&f))
@@ -584,7 +588,13 @@ impl Broker {
     pub fn handle(&self, req: Request, buf: &Buf) -> Reply {
         let unseen = matches!(req, Request::Flush { .. } | Request::Write { delayed: true, .. });
         match self.dispatch(req, buf) {
-            Ok(reply) => reply,
+            Ok(mut reply) => {
+                if let Reply::Entry { attr, .. } | Reply::Created { attr, .. } | Reply::Attr(attr) = &mut reply {
+                    attr.mode = self.view.flags.mode(attr.mode);
+                    attr.rdev = self.view.flags.rdev(attr.rdev);
+                }
+                reply
+            }
             Err(e) => {
                 outcome::judge(&e, unseen);
                 Reply::Err(e.raw_os_error().unwrap_or(libc::EIO))
@@ -594,7 +604,7 @@ impl Broker {
 
     fn dispatch(&self, req: Request, buf: &Buf) -> Result<Reply> {
         use Request as R;
-        if self.read_only && Self::writes(&req) {
+        if self.view.read_only && Self::writes(&req) {
             return err(libc::EROFS);
         }
         match req {
@@ -608,9 +618,12 @@ impl Broker {
             }
             R::Forget { nodes } => self.forget(nodes),
             R::Getattr { node } => return Ok(Reply::Attr(self.node(node)?.getattr()?.0)),
-            R::Setattr { node, set, fh } => {
+            R::Setattr { node, mut set, fh } => {
                 offset(set.size)?;
                 let node = self.node(node)?;
+                if set.valid & SET_MODE != 0 && self.view.flags.noexec {
+                    set.mode = self.view.flags.wanted(node.getattr()?.0.mode, set.mode);
+                }
                 if set.valid & SET_SIZE != 0 && node.kind() != libc::S_IFREG {
                     return err(if node.is_dir() { libc::EISDIR } else { libc::EINVAL });
                 }
