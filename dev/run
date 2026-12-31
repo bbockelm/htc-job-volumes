@@ -1,11 +1,13 @@
 #!/bin/sh
 # Run a command in the dev image. The capabilities are what virtiofsd's own
-# sandbox needs (new namespaces, mounts, file handles); nothing is shared with the host but
-# this directory.
+# sandbox needs (new namespaces, mounts, file handles), and its own /proc needs one
+# that Docker has not covered in part. Nothing is shared with the host but this
+# directory.
 set -e
 here=$(cd "$(dirname "$0")/.." && pwd)
 exec docker run --rm --init $KATA_CEPHFS_DOCKER_ARGS \
   --cap-add SYS_ADMIN --cap-add SYS_RESOURCE --cap-add DAC_READ_SEARCH --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+  --security-opt systempaths=unconfined \
   --ulimit nofile=1048576 --shm-size 1g \
   -v "$here":/work -v kata-cephfs-target:/work/target -v kata-cephfs-cargo:/opt/cargo/registry \
   kata-cephfs-dev "$@"

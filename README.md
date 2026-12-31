@@ -16,7 +16,7 @@ This is a prototype. Its tests use a real Ceph cluster and a real QEMU guest, an
 ```
 
 - **`cephfs-broker`** mounts one CephFS directory with libcephfs. It reads the key as root, then switches to an unprivileged user. Every operation runs as the user and groups given on its command line. The router cannot ask for a different user or name a path outside the directory.
-- **`virtiofsd-ceph`** is virtiofsd 1.15.0 with one addition. When a shared directory contains a broker's socket (`.cephfs-broker.sock`), the guest sees the broker's CephFS directory there instead. Everything else behaves as in virtiofsd.
+- **`virtiofsd-ceph`** is virtiofsd 1.15.0 with one addition and a tighter sandbox. When a shared directory contains a broker's socket (`.cephfs-broker.sock`), the guest sees the broker's CephFS directory there instead. Everything else behaves as in virtiofsd.
 - **`cephfs-volume-plugin`** is a Docker volume plugin. It starts a broker when a container starts and stops it afterwards.
 
 Kata starts one virtiofsd per VM and bind-mounts each volume into its shared directory, so a container manager only has to mount the *placeholder* directory that holds the socket.
@@ -66,7 +66,7 @@ With `show`, only one class counts for each entry, as in Linux: a directory in o
 
 Always include `volume-nocopy`, and use a new volume name for each container: a volume serves one container and disappears when that container stops or fails to start. Under an ordinary runtime the volume appears empty except for the broker's socket.
 
-Each broker is a systemd unit, `cephfs-volume-NAME.service`, with its messages in the journal. It may use 4 GB of memory; to change that, add `--memory-max` to the plugin's command line. Restarting the plugin does not affect running containers.
+Each broker is a systemd unit, `cephfs-volume-NAME.service`, with its messages in the journal. It may use 4 GB of memory; to change that, add `--memory-max` to the plugin's command line. `--unit-property` sets any other systemd property. Restarting the plugin does not affect running containers.
 
 ## Use with HTCondor
 
@@ -119,9 +119,17 @@ Once it prints `READY`, bind-mount the placeholder into one container. The broke
 
 Root in the guest can do no more in CephFS than the job's user can, because the broker checks every request.
 
-A guest that takes over `virtiofsd-ceph` gets no key and no network, and in CephFS still only what the job's user can do. Like Kata's own virtiofsd, though, that process runs as root on the host. Its sandbox holds it to the VM's shared directory, which includes the other directories mounted into the container.
+A guest that takes over `virtiofsd-ceph` gets no key and no network, and in CephFS still only what the job's user can do. Its sandbox holds it to the VM's shared directory, which includes the other directories mounted into the container. There it can read and change files of any owner, as Kata's own virtiofsd can. Where the host allows user namespaces, it is root only inside one, with no power over the rest of the host. Otherwise it logs `Continuing without a user namespace` and runs as the host's root with six capabilities.
 
 A guest that goes on to take over `cephfs-broker` gets the key. Ceph's path restrictions cover metadata only: with the usual `allow rw tag cephfs data=<fs>` capability, that key can read and write all file data in the filesystem. `path` does not limit the key either. Use a separate key for these volumes, limited to the needed pools or namespaces.
+
+On the host, the broker is an unprivileged process that cannot start programs, change files by name, or signal other processes. systemd shows it a read-only system without home directories. Where the kernel has Landlock, it can read only system directories and its Ceph configuration; otherwise it logs `continuing without Landlock`. It can reach any network address. To allow only Ceph's networks, and DNS servers if `ceph.conf` uses names, add to the plugin's command line:
+
+```
+--unit-property=IPAddressDeny=any --unit-property=IPAddressAllow=192.0.2.0/24
+```
+
+Root in the guest cannot make device files or set file capabilities in the container's own files. To allow both, add `--user-namespace=never` and `--modcaps=+mknod:+setfcap` to `virtio_fs_extra_args`.
 
 ## Behaviour to know about
 
@@ -134,7 +142,7 @@ A guest that goes on to take over `cephfs-broker` gets the key. Ceph's path rest
 - Appending finds the real end of the file even if another machine has moved it. As with `ceph-fuse`, two machines that append at the same instant can still overwrite each other's data.
 - A file opened with `O_APPEND` cannot be mapped with `MAP_SHARED` on older guest kernels.
 - POSIX ACLs that others have set are enforced, but the job cannot see or change them. The guest kernel checks the ordinary mode first, so an ACL cannot give a job more than the mode shows for its user and groups.
-- A VM can keep about a million files in its cache of names and attributes, then gets `ENFILE` until it drops some. Jobs that walk larger trees can hit this.
+- A VM can keep about a million files in its cache of names and attributes, then gets `ENFILE` until it drops some. The same goes for the container's own files. Jobs that walk larger trees can hit this.
 - Extended attributes need `--xattr` in `virtio_fs_extra_args`; only `user.*` can be set.
 
 ## Check a host
@@ -154,7 +162,7 @@ It writes only in a new directory in the share, which it removes. If the host ha
 docker build -t kata-cephfs-dev dev
 dev/run dev/test    # broker tests against a throwaway Ceph cluster
 dev/run dev/e2e     # the same cluster, from inside a QEMU guest
-dev/plugin-test RPM # the packaged plugin with Docker and systemd on EL10
+dev/plugin-test RPM # the packaged plugin with Docker and systemd on the EL release it is for
 dev/kata-test RPM KATA-RPM # a container under Kata; needs x86_64 with KVM
 ```
 

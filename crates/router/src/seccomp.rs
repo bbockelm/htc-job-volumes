@@ -5,7 +5,7 @@
 use libseccomp_sys::{
     scmp_arg_cmp, scmp_compare, seccomp_rule_add_array,
     seccomp_init, seccomp_load, seccomp_release, seccomp_rule_add, SCMP_ACT_ALLOW,
-    SCMP_ACT_KILL_PROCESS, SCMP_ACT_LOG, SCMP_ACT_TRAP,
+    SCMP_ACT_ERRNO, SCMP_ACT_KILL_PROCESS, SCMP_ACT_LOG, SCMP_ACT_TRAP,
 };
 use std::convert::TryInto;
 use std::{error, fmt};
@@ -71,8 +71,6 @@ pub fn enable_seccomp(action: SeccompAction, allow_remote_logging: bool) -> Resu
     allow_syscall!(ctx, libc::SYS_capget); // For CAP_FSETID
     allow_syscall!(ctx, libc::SYS_capset);
     allow_syscall!(ctx, libc::SYS_clock_gettime);
-    allow_syscall!(ctx, libc::SYS_clone);
-    allow_syscall!(ctx, libc::SYS_clone3);
     allow_syscall!(ctx, libc::SYS_close);
     allow_syscall!(ctx, libc::SYS_copy_file_range);
     allow_syscall!(ctx, libc::SYS_dup);
@@ -205,7 +203,6 @@ pub fn enable_seccomp(action: SeccompAction, allow_remote_logging: bool) -> Resu
     ))]
     allow_syscall!(ctx, libc::SYS_unlink);
     allow_syscall!(ctx, libc::SYS_unlinkat);
-    allow_syscall!(ctx, libc::SYS_unshare);
     allow_syscall!(ctx, libc::SYS_utimensat);
     allow_syscall!(ctx, libc::SYS_write);
     allow_syscall!(ctx, libc::SYS_writev);
@@ -214,6 +211,29 @@ pub fn enable_seccomp(action: SeccompAction, allow_remote_logging: bool) -> Resu
         allow_syscall!(ctx, libc::SYS_sendto); // Required by syslog
     }
 
+
+    // Narrower than virtiofsd's list: no new namespaces. clone3 hides its flags,
+    // so it is refused in a way that makes the C library use clone.
+    let first = |op, datum_a: libc::c_int, datum_b| scmp_arg_cmp { arg: 0, op, datum_a: datum_a as u64, datum_b };
+    let namespaces = libc::CLONE_NEWNS
+        | libc::CLONE_NEWCGROUP
+        | libc::CLONE_NEWUTS
+        | libc::CLONE_NEWIPC
+        | libc::CLONE_NEWUSER
+        | libc::CLONE_NEWPID
+        | libc::CLONE_NEWNET;
+    for (call, condition) in [
+        (libc::SYS_clone, first(scmp_compare::SCMP_CMP_MASKED_EQ, namespaces, 0)),
+        (libc::SYS_unshare, first(scmp_compare::SCMP_CMP_EQ, libc::CLONE_FS, 0)),
+    ] {
+        if unsafe { seccomp_rule_add_array(ctx, SCMP_ACT_ALLOW, call as i32, 1, &condition) } != 0 {
+            return Err(Error::AllowSeccompSyscall(call as i32));
+        }
+    }
+    let refuse = SCMP_ACT_ERRNO(libc::ENOSYS as u16);
+    if unsafe { seccomp_rule_add(ctx, refuse, libc::SYS_clone3 as i32, 0) } != 0 {
+        return Err(Error::AllowSeccompSyscall(libc::SYS_clone3 as i32));
+    }
 
     // Added to virtiofsd's list: reach the CephFS broker. Only AF_UNIX sockets
     // can be created, and the sandbox has no network of its own.

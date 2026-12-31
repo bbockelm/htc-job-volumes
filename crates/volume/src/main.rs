@@ -43,6 +43,9 @@ struct Opt {
     /// Most memory one broker may use, as systemd's MemoryMax
     #[arg(long, default_value = "4G")]
     memory_max: String,
+    /// Extra systemd property for every broker, such as IPAddressDeny=any
+    #[arg(long = "unit-property", value_name = "NAME=VALUE")]
+    unit_properties: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]

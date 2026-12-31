@@ -234,6 +234,42 @@ def device_files_are_refused():
 
 
 @test
+def files_from_the_image_can_be_changed():
+    I = "/image"
+    os.unlink(I + "/deleted")
+    assert not os.path.lexists(I + "/deleted")
+    fails([errno.ENOENT], open, I + "/deleted")
+    os.unlink(I + "/replaced")
+    with open(I + "/replaced", "w") as f:
+        f.write("new")
+    with open(I + "/changed", "a") as f:
+        f.write(" and more")
+    assert open(I + "/changed").read() == "image and more"
+    os.unlink(I + "/dir/file")
+    os.rmdir(I + "/dir")
+    os.mkdir(I + "/dir")
+    assert os.listdir(I + "/dir") == []
+    assert sorted(os.listdir(I)) == ["changed", "dir", "replaced"]
+
+
+@test
+def guest_root_cannot_make_devices_on_the_host():
+    for kind, dev in ((stat.S_IFBLK, os.makedev(8, 0)), (stat.S_IFCHR, os.makedev(1, 3))):
+        fails([errno.EPERM], os.mknod, "/scratch/dev", kind | 0o666, dev)
+    os.mkfifo("/scratch/fifo")
+    os.unlink("/scratch/fifo")
+    # What installing packages as root needs still works.
+    with open("/scratch/owned", "w") as f:
+        f.write("x")
+    os.chown("/scratch/owned", 22222, 33333)
+    os.chmod("/scratch/owned", 0o4700)
+    s = os.stat("/scratch/owned")
+    assert (s.st_uid, s.st_gid, s.st_mode & 0o7777) == (22222, 33333, 0o4700)
+    assert open("/scratch/owned").read() == "x"
+    os.unlink("/scratch/owned")
+
+
+@test
 def volume_of_one_directory():
     assert open("/mine/by-root").read() == "x"
     for name in ("bob", "bob-open", "alice", "project"):

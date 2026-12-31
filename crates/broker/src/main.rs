@@ -311,7 +311,7 @@ fn run(opt: Opt) -> Fallible<()> {
     let key = read_key(&opt.keyring, &opt.id)?;
     let listener = bind(&opt.placeholder)?;
     let signals = signals().map_err(|e| format!("cannot set up signals: {e}"))?;
-    confine::drop_privileges(opt.run_as_uid, opt.run_as_gid)
+    confine::drop_privileges(opt.run_as_uid, opt.run_as_gid, &opt.conf)
         .map_err(|e| format!("cannot drop privileges: {e}"))?;
 
     let ceph = |what: &str| {

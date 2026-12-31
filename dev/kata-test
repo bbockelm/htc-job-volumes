@@ -3,7 +3,7 @@
 # x86_64 host with KVM and the vhost_vsock and vhost_net modules:
 #   dev/kata-test KATA-CEPHFS-RPM KATA-CONTAINERS-STATIC-RPM
 set -e
-. "$(dirname "$0")/el10.sh"
+. "$(dirname "$0")/el.sh"
 docker cp -q "$2" $id-el:/tmp/kata.rpm
 docker exec -i $id-el sh -s <<'SCRIPT'
 until systemctl is-active -q docker; do sleep 1; done

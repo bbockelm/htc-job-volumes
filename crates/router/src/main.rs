@@ -3,11 +3,13 @@
 // SPDX-License-Identifier: (Apache-2.0 AND BSD-3-Clause)
 
 // Based on virtiofsd 1.15.0's main.rs. Changes: the filesystem is wrapped in
-// `Mux`, the seccomp filter is ours, --writeback is
-// refused, and live migration is not offered.
+// `Mux`, the seccomp filter is ours, it runs in a user namespace with fewer
+// capabilities and without file handles, --writeback is refused, and live
+// migration is not offered.
 
 mod mux;
 mod seccomp;
+mod userns;
 
 use log::*;
 use passthrough::xattrmap::XattrMap;
@@ -213,7 +215,10 @@ struct Opt {
     /// not only helpful with resources, but may also be important in cases where virtiofsd should
     /// only have file descriptors open for files that are open in the guest, e.g. to get around
     /// bad interactions with NFS's silly renaming.
-    #[arg(long, require_equals = true, default_value = "prefer")]
+    ///
+    /// Opening them takes a capability that reaches every file on the host, so the default differs
+    /// from virtiofsd's, and other values rule out a user namespace.
+    #[arg(long, require_equals = true, default_value = "never")]
     inode_file_handles: InodeFileHandlesCommandLineMode,
 
     /// The caching policy the file system should use (auto, always, never, metadata)
@@ -241,6 +246,11 @@ struct Opt {
     /// Print vhost-user.json backend program capabilities and exit
     #[arg(long = "print-capabilities")]
     print_capabilities: bool,
+
+    /// Run as root of a user namespace instead of as the host's root: "auto" does so where the host
+    /// allows it, "never" does not
+    #[arg(long = "user-namespace", default_value = "auto", value_parser = ["auto", "never"])]
+    user_namespace: String,
 
     /// Modify the list of capabilities, e.g., --modcaps=+sys_admin:-chown
     #[arg(long)]
@@ -611,8 +621,6 @@ fn drop_capabilities(inode_file_handles: InodeFileHandlesMode, modcaps: Option<S
         "FSETID",
         "SETGID",
         "SETUID",
-        "MKNOD",
-        "SETFCAP",
     ];
     let (mut required_caps, disabled_caps) = parse_modcaps(default_caps, modcaps);
 
@@ -830,6 +838,21 @@ fn main() {
     // hard to actually do something; the number of `128` is completely arbitrary.
     if guest_fd_limit < 128 {
         warn!("File descriptor count limit is very small, leaving only {guest_fd_limit} file descriptors for the guest");
+    }
+
+    let can_leave_root = unsafe { libc::geteuid() } == 0
+        && opt.sandbox == SandboxMode::Namespace
+        && opt.uid_map.is_empty()
+        && opt.gid_map.is_empty()
+        && opt.inode_file_handles == InodeFileHandlesCommandLineMode::Never;
+    if opt.user_namespace == "auto" && can_leave_root {
+        match userns::probe() {
+            Ok(()) => userns::enter().unwrap_or_else(|error| {
+                error!("Error entering a user namespace: {error}");
+                process::exit(1)
+            }),
+            Err(error) => warn!("Continuing without a user namespace: {error}"),
+        }
     }
 
     let mut sandbox = Sandbox::new(

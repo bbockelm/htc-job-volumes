@@ -43,7 +43,7 @@ jobs:
       - *buildx
       - *image
       - run: dev/run dev/e2e
-      - run: dev/run dev/e2e --xattr
+      - run: dev/run dev/e2e --xattr --no-userns
 
   package:
     name: RPM for EL${{ matrix.el }}
@@ -63,18 +63,21 @@ jobs:
           if-no-files-found: error
 
   plugin:
-    name: Docker plugin tests on EL10
+    name: Docker plugin tests on EL${{ matrix.el }}
     needs: package
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        el: [9, 10]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - *buildx
       - *image
-      - &rpm
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: rpm-el10
+          name: rpm-el${{ matrix.el }}
           path: rpm
       - run: dev/plugin-test rpm/kata-cephfs-[0-9]*.x86_64.rpm
 
@@ -88,7 +91,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - *buildx
       - *image
-      - *rpm
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rpm-el10
+          path: rpm
       - id: kata
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

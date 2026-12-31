@@ -34,6 +34,42 @@ struct User {
     groups: Vec<u32>,
 }
 
+/// Everything the broker can do without. It also confines itself, but only once
+/// it has read the key and opened its socket.
+const SANDBOX: &[&str] = &[
+    "CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_READ_SEARCH",
+    "DevicePolicy=closed",
+    "KeyringMode=private",
+    "LockPersonality=yes",
+    "MemoryDenyWriteExecute=yes",
+    "NoNewPrivileges=yes",
+    "PrivateDevices=yes",
+    "PrivateIPC=yes",
+    "PrivateTmp=yes",
+    "ProcSubset=pid",
+    "ProtectClock=yes",
+    "ProtectControlGroups=yes",
+    "ProtectHostname=yes",
+    "ProtectKernelLogs=yes",
+    "ProtectKernelModules=yes",
+    "ProtectKernelTunables=yes",
+    "ProtectProc=invisible",
+    "ProtectSystem=strict",
+    // ProtectSystem leaves it writable when combined with some of the others.
+    "ReadOnlyPaths=/run",
+    "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
+    "RestrictNamespaces=yes",
+    "RestrictRealtime=yes",
+    "RestrictSUIDSGID=yes",
+    "SystemCallArchitectures=native",
+    "TasksMax=512",
+];
+
+/// Whether systemd's ProtectHome would hide a file.
+fn in_home(path: &str) -> bool {
+    ["/home/", "/root/", "/run/user/"].iter().any(|home| path.starts_with(home))
+}
+
 fn context(what: impl std::fmt::Display) -> impl Fn(io::Error) -> String {
     move |e| format!("{what}: {e}")
 }
@@ -242,9 +278,15 @@ impl Volumes {
             "--property=TimeoutStopSec=330".into(),
             format!("--property=MemoryMax={}", self.opt.memory_max),
             "--property=LimitNOFILE=524288".into(),
-            "--".into(),
-            self.opt.broker.display().to_string(),
+            format!("--property=ReadWritePaths={}", mnt.display()),
         ];
+        args.extend(SANDBOX.iter().map(|p| format!("--property={p}")));
+        if !in_home(&share.keyring) && !share.conf.as_deref().is_some_and(in_home) {
+            args.push("--property=ProtectHome=yes".into());
+        }
+        // Last, so that they win.
+        args.extend(self.opt.unit_properties.iter().map(|p| format!("--property={p}")));
+        args.extend(["--".into(), self.opt.broker.display().to_string()]);
         // systemd would expand ${NAME}.
         let mut arg = |option: &str, value: &str| args.push(format!("--{option}={}", value.replace('$', "$$")));
         arg("placeholder", &mnt.display().to_string());

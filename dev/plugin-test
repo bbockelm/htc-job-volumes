@@ -1,12 +1,12 @@
 #!/bin/sh
-# Test the packaged volume plugin with real Docker and systemd on Enterprise
-# Linux 10, against a throwaway cluster. Run on the host, not through dev/run:
-#   dev/plugin-test out/aarch64/kata-cephfs-0.2.3-1.el10.aarch64.rpm
+# Test the packaged volume plugin with real Docker and systemd on the Enterprise
+# Linux that it is for, against a throwaway cluster. Run on the host, not through dev/run:
+#   dev/plugin-test out/aarch64/kata-cephfs-0.2.4-1.el10.aarch64.rpm
 # To test check/vm-check there instead, add a directory with its initramfs.gz
 # and an x86_64 Kata kernel, named vmlinux.container.
 set -e
 vm=${2:+$(cd "$2" && pwd)}
-. "$(dirname "$0")/el10.sh"
+. "$(dirname "$0")/el.sh"
 if [ -z "$vm" ]; then
 	docker exec $id-el python3 /dev-scripts/plugin_test.py
 	exit

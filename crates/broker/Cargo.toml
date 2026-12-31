@@ -9,6 +9,7 @@ cephfs-proto = { path = "../proto" }
 libc.workspace = true
 clap.workspace = true
 libseccomp-sys.workspace = true
+landlock = "0.4.8"
 
 [build-dependencies]
 bindgen = "0.72"

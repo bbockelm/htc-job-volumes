@@ -9,12 +9,15 @@ import platform
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 
 XATTR = "--xattr" in sys.argv
+# As on a host that does not let the router use a user namespace.
+NO_USERNS = "--no-userns" in sys.argv
 BIN = os.environ.get("BIN", "/work/target/debug")
 HERE = os.path.dirname(os.path.abspath(__file__))
 top = tempfile.mkdtemp(prefix="e2e-")
@@ -26,6 +29,8 @@ subprocess.run(["mount", "--bind", share, share], check=True)
 subprocess.run(["mount", "--make-shared", share], check=True)
 cid = "c" * 64
 procs = []
+if NO_USERNS:
+    subprocess.run(["mount", "--bind", "/dev/null", "/proc/kcore"], check=True)
 
 
 def run(*cmd):
@@ -107,6 +112,10 @@ try:
         os.symlink("usr/" + d, f"{rootfs}/{d}")
     if os.path.exists("/lib64"):
         os.symlink("usr/lib64", f"{rootfs}/lib64")
+    os.makedirs(rootfs + "/image/dir")
+    for name in ("deleted", "replaced", "changed", "dir/file"):
+        with open(f"{rootfs}/image/{name}", "w") as f:
+            f.write("image")
     for d in ("dev", "proc", "tmp", "scratch", "staging", "readonly", "mine", "projects", "var"):
         os.mkdir(f"{rootfs}/{d}")
     shutil.copy(HERE + "/guest_test.py", rootfs)
@@ -127,7 +136,14 @@ try:
     ro, ro_holder = broker("readonly", "--read-only")
     mine, mine_holder = broker("mine", "--path", "alice")
     projects, projects_holder = broker("projects", "--root", "/projects", "--show", "user+group")
-    bind(rootfs, cid + "/rootfs")
+    # As Docker does it: the image below, and what the container changes above.
+    layer = top + "/layer"
+    os.mkdir(layer)
+    run("mount", "-t", "tmpfs", "tmpfs", layer)
+    for d in ("upper", "work", "merged"):
+        os.mkdir(f"{layer}/{d}")
+    run("mount", "-t", "overlay", "overlay", "-o", f"lowerdir={rootfs},upperdir={layer}/upper,workdir={layer}/work", layer + "/merged")
+    bind(layer + "/merged", cid + "/rootfs")
     run("mount", "--bind", "/usr", f"{share}/{cid}/rootfs/usr")
     bind(scratch, cid + "-1111111111111111-scratch")
 
@@ -180,6 +196,13 @@ try:
             links = subprocess.run(["nsenter", "-t", pid, "-n", "cat", "/proc/net/dev"], capture_output=True, text=True).stdout
             assert not [l for l in links.splitlines()[2:] if not l.strip().startswith(("lo:", "tunl", "sit", "gre", "erspan", "ip_vti", "ip6", "gretap"))], links
             assert not os.path.exists(f"/proc/{pid}/root/etc/ceph")
+            own = os.readlink(f"/proc/{pid}/ns/user") != os.readlink("/proc/self/ns/user")
+            assert own != NO_USERNS, "user namespace: " + str(own)
+            status = [dict(l.split(":", 1) for l in open(p.replace("ns/net", "status")).read().splitlines()) for p in daemons]
+            # One only waits for the other, which has chown, dac_override,
+            # fowner, fsetid, setgid, and setuid.
+            assert sorted(int(s["CapPrm"], 16) for s in status) == [0, 0xdb], status
+            assert [s["Seccomp"].strip() for s in status if int(s["CapPrm"], 16)] == ["2"], status
             print("HOST ok router has no network and cannot see the keyring")
     qemu.wait()
     assert " 0 failed" in result, "guest tests failed: " + (result or "no result")
@@ -189,6 +212,10 @@ try:
     for path in host_files:
         assert open(path).read() == "host", path
     print("HOST ok files outside the share are untouched")
+    for name in ("deleted", "replaced", "changed", "dir/file"):
+        assert open(f"{rootfs}/image/{name}").read() == "image", name
+    assert stat.S_ISCHR(os.lstat(layer + "/upper/image/deleted").st_mode), "no whiteout"
+    print("HOST ok the image is untouched")
 
     import cephfs
     fs = cephfs.LibCephFS(conffile="/etc/ceph/ceph.conf", auth_id="admin", conf={"keyring": "/etc/ceph/ceph.client.admin.keyring"})

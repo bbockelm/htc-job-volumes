@@ -39,11 +39,68 @@ def gone(name):
     return state(name) == "inactive" and not os.path.exists(f"{STATE}/{name}")
 
 
-def router(name):
+def router(name, greet=True):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     s.connect(f"{STATE}/{name}/mnt/.cephfs-broker.sock")
-    assert s.recvmsg(65536, 65536)[0], "no greeting"
+    if greet:
+        assert s.recvmsg(65536, 65536)[0], "no greeting"
     return s
+
+
+class Files:
+    """Enough of the router's side of the protocol to read and write files."""
+    LANE = 1 << 20
+
+    def __init__(self, control):
+        _, fds, _, _ = socket.recv_fds(control, 65536, 253)
+        self.lane, self.memory = socket.socket(fileno=fds[0]), fds[1]
+        self.rest = fds[2:]
+
+    @staticmethod
+    def number(n):
+        out = b""
+        while n > 127:
+            out, n = out + bytes([n & 127 | 128]), n >> 7
+        return out + bytes([n])
+
+    def call(self, kind, *fields):
+        """Strings go with their length; the reply is a list of numbers."""
+        text = lambda f: self.number(len(f)) + f
+        self.lane.send(self.number(kind) + b"".join(text(f) if isinstance(f, bytes) else self.number(f) for f in fields))
+        reply, out, shift = self.lane.recv(65536), [0], 0
+        assert reply, "the broker is gone"
+        for byte in reply:
+            out[-1] |= (byte & 127) << shift
+            shift += 7
+            if byte < 128:
+                out.append(0)
+                shift = 0
+        return out[:-1]
+
+    def lookup(self, parent, name):
+        kind, node, *_ = self.call(1, parent, name)
+        assert kind == 2, (name, kind, node)
+        return node
+
+    def write(self, parent, name, data):
+        kind, *_, fh = self.call(14, parent, name, 0o644, os.O_RDWR)
+        assert kind == 3, (name, kind)
+        for off in range(0, len(data), self.LANE):
+            part = data[off:off + self.LANE]
+            os.pwrite(self.memory, part, 0)
+            assert self.call(16, fh, off, len(part), 0) == [6, len(part)]
+        assert self.call(18, fh, 0) == [0], "fsync"
+        return fh
+
+    def read(self, fh, off, size):
+        kind, n = self.call(15, fh, off, size)
+        assert kind == 6
+        return os.pread(self.memory, n, self.LANE - n)
+
+    def close(self):
+        self.lane.close()
+        for fd in [self.memory, *self.rest]:
+            os.close(fd)
 
 
 def process(name):
@@ -74,6 +131,36 @@ def test_lifecycle():
     run("docker", "start", "c1")
     run("docker", "rm", "-f", "c1")
     wait("broker gone again", lambda: gone("v1"))
+
+
+def test_sandboxed_broker_moves_data():
+    create("c1", "d1", "share=SHARED", "user=alice", "path=alice")
+    run("docker", "start", "c1")
+    control = router("d1", greet=False)
+    files = Files(control)
+    data = os.urandom(5 << 20) + b"end"
+    fh = files.write(1, b"moved", data)
+    got = b"".join(files.read(fh, off, 1 << 20) for off in range(0, len(data), 1 << 20))
+    assert got == data
+    assert files.call(21, fh) == [0]
+    assert files.lookup(1, b"moved")
+    assert files.call(9, 1, b"moved") == [0]
+    pid = run("systemctl", "show", "-P", "MainPID", "cephfs-volume-d1.service")
+    status = dict(l.split(":", 1) for l in open(f"/proc/{pid}/status").read().splitlines())
+    caps = [status[c].strip() for c in ("CapInh", "CapPrm", "CapEff", "CapAmb")]
+    assert set(caps) == {"0" * 16} and status["NoNewPrivs"].strip() == "1" and status["Seccomp"].strip() == "2", status
+    for d in ("/etc", "/usr", "/var", "/run", STATE, f"{STATE}/d1"):
+        assert "Read-only" in run("nsenter", "-t", pid, "-m", "touch", f"{d}/probe", ok=False), d
+    print(run("systemd-analyze", "security", "--no-pager", "cephfs-volume-d1.service", ok=None).splitlines()[-1])
+    control.close()
+    files.close()
+    wait("broker gone", lambda: state("d1") == "inactive")
+    log = run("journalctl", "-u", "cephfs-volume-d1.service", "-o", "cat", "--no-pager")
+    print("Landlock:", "missing" if "without Landlock" in log else "used")
+    for bad in ("Unknown", "ignoring", "Failed", "dumped"):
+        assert bad not in log, log
+    run("docker", "rm", "-f", "c1")
+    wait("volume gone", lambda: gone("d1"))
 
 
 def test_readahead():
@@ -195,7 +282,7 @@ def test_unreachable_ceph_is_given_up_on():
     dropin = "/run/systemd/system/cephfs-volume-plugin.service.d"
     os.makedirs(dropin)
     with open(dropin + "/t.conf", "w") as f:
-        f.write("[Service]\nExecStart=\nExecStart=/usr/libexec/cephfs-volume-plugin --mount-timeout=8\n")
+        f.write("[Service]\nExecStart=\nExecStart=/usr/libexec/cephfs-volume-plugin --mount-timeout=8 --unit-property=TasksMax=300\n")
     run("systemctl", "daemon-reload")
     run("systemctl", "restart", "cephfs-volume-plugin.service")
     create("c1", "v8", "share=SHARED", "user=alice")
@@ -205,6 +292,11 @@ def test_unreachable_ceph_is_given_up_on():
         assert time.time() - start < 20, "gave up slowly"
         wait("broker gone", lambda: gone("v8"), 5)
     run("docker", "rm", "-f", "c1")
+    create("c1", "v9", "share=SHARED", "user=alice")
+    run("docker", "start", "c1")
+    assert run("systemctl", "show", "-P", "TasksMax", "cephfs-volume-v9.service") == "300"
+    run("docker", "rm", "-f", "c1")
+    wait("broker gone", lambda: gone("v9"))
     os.remove(dropin + "/t.conf")
     run("systemctl", "daemon-reload")
     run("systemctl", "restart", "cephfs-volume-plugin.service")

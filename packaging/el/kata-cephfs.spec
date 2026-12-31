@@ -2,7 +2,7 @@
 %global kataconf %{_sysconfdir}/kata-containers/runtime-rs/config.d
 
 Name:           kata-cephfs
-Version:        0.2.3
+Version:        0.2.4
 Release:        1%{?dist}
 Summary:        CephFS volumes for Kata Containers through per-job libcephfs brokers
 License:        Apache-2.0 AND BSD-3-Clause
@@ -70,6 +70,14 @@ install -D -m 0644 packaging/el/sysusers.conf %{buildroot}%{_sysusersdir}/%{name
 %{_sysusersdir}/%{name}.conf
 
 %changelog
+* Thu Dec 31 2026 kata-cephfs maintainers - 0.2.4-1
+- Run virtiofsd-ceph in a user namespace where the host allows it
+- Stop guests from making device files and setting file capabilities on Kata's
+  own shared files
+- Confine cephfs-broker with systemd's sandboxing, Landlock, and a list of
+  allowed system calls
+- Add --unit-property to the plugin
+
 * Thu Dec 31 2026 kata-cephfs maintainers - 0.2.3-1
 - Add the path option, which mounts one directory of a share
 - Add the show option, which hides directories the user cannot read
