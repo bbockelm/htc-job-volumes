@@ -47,7 +47,7 @@ def check(what, want, got):
 def configure():
     """Everything between ``` in the README's part on HTCondor."""
     text = open("/tmp/README.md").read()
-    part = text[text.index("## Use with HTCondor"):text.index("## Use without Docker's plugin")]
+    part = re.search(r"^## Use with HTCondor$.*?(?=^## )", text, re.S | re.M)[0]
     blocks = re.findall(r"^```\n(.*?)^```$", part, re.S | re.M)
     readme = "\n".join(blocks)
     for name in ("CEPH_STAGING_MOUNT_IF", "CEPH_PROJECTS_MOUNT_OPTS", "SYSTEM_PERIODIC_HOLD_StarterErrors"):
@@ -132,7 +132,7 @@ def started(job, times=1):
     if not KATA:
         # Until something connects, the broker expects a VM to come.
         s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        s.connect(f"/run/kata-cephfs/volumes/{unit[len('cephfs-volume-'):-len('.service')]}/mnt/.cephfs-broker.sock")
+        s.connect(f"/run/cephfs-broker/volumes/{unit[len('cephfs-volume-'):-len('.service')]}/mnt/.cephfs-broker.sock")
         vms.append(s)
     # Without CephFS, Kata cannot create the container, and HTCondor holds the job.
     name = f"HTCJob{job.replace('.', '_')}_"
@@ -146,11 +146,12 @@ def done(job):
 
 vms = []
 wait("docker", lambda: run("systemctl", "is-active", "docker", ok=False) == "active")
-run("rpm", "-i", "/tmp/kata-cephfs.rpm", *(["/tmp/kata.rpm"] if KATA else []))
+run("rpm", "-i", "/tmp/cephfs-broker.rpm",
+    *(["/tmp/virtiofsd-job.rpm", "/tmp/htc-job-volumes-kata.rpm", "/tmp/kata.rpm"] if KATA else []))
 run("groupadd", "-g", "2000", "project")
 run("useradd", "-m", "-u", "1001", "-G", "project", "alice")
 os.chmod(JOBS, 0o755)
-with open("/etc/kata-cephfs.conf", "a") as f:
+with open("/etc/cephfs-broker.conf", "a") as f:
     for share in ("STAGING", "PROJECTS"):
         f.write(f"{share}_PATH = /{share.lower()}\n{share}_CEPH_CLIENT = admin\n{share}_CEPH_FS = cephfs\n"
                 f"{share}_CEPH_KEYRING = /etc/ceph/ceph.client.admin.keyring\n")
@@ -212,7 +213,7 @@ print(end.get("HoldReason"))
 check("the job is held in the end", (5, True), (end["JobStatus"], "Failed too often on execution points" in end.get("HoldReason", "") and "its broker died" in end["HoldReason"]))
 for s in vms:
     s.close()
-wait("volumes gone", lambda: not os.listdir("/run/kata-cephfs/volumes"))
+wait("volumes gone", lambda: not os.listdir("/run/cephfs-broker/volumes"))
 prune = re.search(r"^docker container prune .*$", open("/tmp/README.md").read(), re.M)[0].replace("1h", "0s")
 run(*prune.split())
 check("nothing is left behind", ("", "nfs_home"), (run("docker", "ps", "-aq"), run("docker", "volume", "ls", "-q")))

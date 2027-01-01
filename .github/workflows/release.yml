@@ -26,7 +26,9 @@ jobs:
           merge-multiple: true
       - name: Check that the packages are this release
         run: |
-          for el in 9 10; do ls rpms/kata-cephfs-"${TAG#v}"-*.el"$el"*.x86_64.rpm; done
+          for name in cephfs-broker virtiofsd-job htc-job-volumes-kata; do
+            for el in 9 10; do ls rpms/$name-"${TAG#v}"-*.el"$el"*.x86_64.rpm; done
+          done
       - run: |
           (cd rpms && sha256sum -- *.rpm > SHA256SUMS)
           gh release upload "$TAG" rpms/*

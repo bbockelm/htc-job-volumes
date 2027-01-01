@@ -1,27 +1,44 @@
-# kata-cephfs
+# htc-job-volumes
 
-CephFS volumes for [Kata Containers](https://katacontainers.io), without a CephFS mount on the host and without giving the guest, or anything the guest talks to, a Ceph key. They also work for [ordinary containers and other jobs on the host](#on-the-host-without-a-virtual-machine), through FUSE and not the kernel's CephFS client.
+Storage for jobs in containers and virtual machines, with no more rights than the job's own user has. It is made for HTCondor, but also works with Docker and [Kata Containers](https://katacontainers.io) alone.
+
+- **`virtiofsd-job`** gives a virtual machine its volumes, from any filesystem of the host. It works on them as the job's user, so that root in the guest gets no more than that.
+- **`cephfs-broker`** gives a job a CephFS directory, and keeps the Ceph key away from it. The host does not mount CephFS with the kernel's client.
+
+| Jobs in | NFS, local disks and others | CephFS |
+|---|---|---|
+| Kata Containers | [`virtiofsd-job`](#volumes-under-kata-containers) | [`cephfs-broker`](#cephfs-volumes) and `virtiofsd-job` |
+| Other virtual machines | [`virtiofsd-job`](#virtiofsd-job-without-root) | [`cephfs-broker`](#use-with-other-programs) and `virtiofsd-job` |
+| Ordinary containers, or directly on the host | nothing needed | [`cephfs-broker`](#in-ordinary-containers) |
 
 This is a prototype. Its tests use a real Ceph cluster and a real QEMU guest, and CI also runs containers under Kata itself, but it has not been used in production.
 
 ## How it works
 
+With CephFS, in a virtual machine:
+
 ```
  guest VM            host, one pair per job
 ┌─────────┐ virtio  ┌────────────────┐  Unix socket  ┌───────────────┐
-│ job     │────────▶│ virtiofsd-ceph │──────────────▶│ cephfs-broker │────▶ Ceph
+│ job     │────────▶│ virtiofsd-job  │──────────────▶│ cephfs-broker │────▶ Ceph
 │ /staging│   fs    │ (router)       │ shared memory │ libcephfs, key│
 └─────────┘         └────────────────┘               └───────────────┘
                      no network, no key               no guest access
 ```
 
-- **`cephfs-broker`** mounts one CephFS directory with libcephfs. It reads the key as root, then switches to an unprivileged user. Every operation runs as the user and groups given on its command line. The router cannot ask for a different user or name a path outside the directory.
-- **`virtiofsd-ceph`** is virtiofsd 1.15.0 with two additions and a tighter sandbox. When a shared directory contains a broker's socket (`.cephfs-broker.sock`), the guest sees the broker's CephFS directory there instead. And it works on the container's other volumes as [the user that the container runs as](#other-volumes).
+- **`virtiofsd-job`** is virtiofsd 1.15.0 with two additions and a tighter sandbox. It works on the container's volumes as [the user that the container runs as](#volumes-under-kata-containers). And when a shared directory contains a broker's socket (`.cephfs-broker.sock`), the guest sees the broker's CephFS directory there instead.
+- **`cephfs-broker`** mounts one CephFS directory with libcephfs. It reads the key as root, then switches to an unprivileged user. Every operation runs as the user and groups given on its command line. The router cannot ask for a different user or name a path outside the directory. For a job outside a virtual machine, the broker serves the directory through FUSE, without `virtiofsd-job`.
 - **`cephfs-volume-plugin`** is a Docker volume plugin. It starts a broker when a container starts and stops it afterwards.
 
 Kata starts one virtiofsd per VM and bind-mounts each volume into its shared directory, so a container manager only has to mount the *placeholder* directory that holds the socket.
 
 ## Install
+
+| Package | | Needed for |
+|---|---|---|
+| `virtiofsd-job` | The program of that name | Virtual machines |
+| `htc-job-volumes-kata` | Settings that have Kata use `virtiofsd-job` | Kata Containers |
+| `cephfs-broker` | The broker, the volume plugin and the `cephfs-broker` user | CephFS |
 
 Packages for Enterprise Linux are built with:
 
@@ -30,11 +47,55 @@ packaging/build-el 10 tentacle amd64 out
 packaging/build-kata kata-static-4.5.0-amd64.tar.zst out
 ```
 
-The first makes `kata-cephfs`, which installs the programs, the `cephfs-broker` user, and a Kata drop-in that selects `virtiofsd-ceph`. The second repackages Kata's own release for hosts whose distribution has no Kata package.
+The first makes the packages above. The second repackages Kata's own release for hosts whose distribution has no Kata package.
 
-## Use with Docker
+### Upgrade from kata-cephfs
 
-List the CephFS directories to share in `/etc/kata-cephfs.conf`:
+These packages replace `kata-cephfs`, as this project was called before version 0.4.0. Upgrade while no container uses a CephFS volume. Options and the plugin's name for Docker, `cephfs`, are the same.
+
+| Before | Now |
+|---|---|
+| `/etc/kata-cephfs.conf` | `/etc/cephfs-broker.conf`; the upgrade moves your settings |
+| `/usr/libexec/virtiofsd-ceph` | `/usr/libexec/virtiofsd-job` |
+| `/run/kata-cephfs/plugin.sock` | `/run/cephfs-broker/plugin.sock` |
+| `50-cephfs.toml` in Kata's `config.d` | `50-virtiofsd-job.toml` |
+
+The plugin stays enabled, and Docker does not need a restart. `dnf` installs all three packages; remove those that the host does not need.
+
+## Volumes under Kata Containers
+
+With `htc-job-volumes-kata`, Kata serves the directories and volumes of the host that a container mounts with `virtiofsd-job`. If the container has a user other than root (`docker run --user`), everything in them is done as that user, with the groups from `--group-add`. Root in the guest gets no more than that, and files it makes belong to the user. The container's image is still root's.
+
+So a home directory with mode 0700 works on an NFS server that gives root no rights (`root_squash`):
+
+```
+docker volume create --opt type=nfs --opt o=addr=nfs.example.org,vers=4.2,nosuid,nodev --opt device=:/home nfs_home
+docker run --runtime io.containerd.kata.v2 --user 1001:1001 --group-add 2000 --mount \
+    type=volume,source=nfs_home,target=/home/alice,volume-nocopy,volume-subpath=alice ...
+```
+
+`volume-subpath` needs Docker 26. Mount only what the container is meant to have: it can use all that its user can use there.
+
+- `nosuid`, `nodev` and `noexec` apply in the container if the volume is mounted that way on the host; [see below](#mount-options).
+- If the user cannot be found, or the container runs as root, these volumes are used as root. The first is logged as `Working on volumes as root`. `--volume-user=root` in `virtio_fs_extra_args` asks for that. The mount options above then have no effect.
+- Programs that their user may run but not read do not start from these volumes.
+- File locks work between processes in the VM, not with other machines.
+
+### Mount options
+
+The guest mounts one filesystem for all volumes, so it cannot have `nosuid`, `nodev` or `noexec` for some of them. Instead, it is shown files that these leave nothing to forbid:
+
+- `nosuid`: no file has the setuid or setgid bit, or file capabilities. Directories keep setgid. Changing a file's mode in the container removes the bits.
+- `nodev`: device files belong to no device, and cannot be opened.
+- `noexec`: no file is executable. Scripts and programs still run through an interpreter or loader (`sh script`), or from a copy elsewhere. `chmod +x` works but does not show in the container. `chmod` keeps execute permission for everyone it leaves read permission; it cannot take away only the former.
+
+They bind programs in the container, not someone who controls the guest's kernel.
+
+For a CephFS volume they are options of the volume. For others, they come from the host's mount of the directory given to Docker; filesystems mounted further down in it count as part of it.
+
+## CephFS volumes
+
+List the CephFS directories to share in `/etc/cephfs-broker.conf`:
 
 ```
 STAGING_PATH = /staging
@@ -63,49 +124,27 @@ docker run --runtime io.containerd.kata.v2 --mount \
 | `show` | Hide everything at the top of the volume except what the user can read in one of these ways: `user` (as its owner), `group` (as a member of its group), `world` (as anyone else). Join several with `+`. |
 | `read_only` | `true` to refuse all changes. |
 | `nosuid`, `nodev`, `noexec` | `true` for the effect of the mount option of that name; [see below](#mount-options). |
-| `peer_uid` | User, or its number, that `virtiofsd-ceph` runs as, if not root; [see below](#without-root). |
+| `peer_uid` | User, or its number, that `virtiofsd-job` runs as, if not root; [see below](#virtiofsd-job-without-root). |
 | `htcondor` | `true` to have HTCondor run the job again if CephFS failed under it; [see below](#when-cephfs-fails-under-a-job). |
-| `report` | `true` to have `Unmount` fail if CephFS failed; for programs that call the plugin themselves; [see below](#use-the-plugin-without-docker). |
-| `fuse` | `true` to mount CephFS on the host itself, for jobs that do not run in a virtual machine; [see below](#on-the-host-without-a-virtual-machine). |
+| `report` | `true` to have `Unmount` fail if CephFS failed; for programs that call the plugin themselves; [see below](#use-with-other-programs). |
+| `fuse` | `true` to mount CephFS on the host itself, for jobs that do not run in a virtual machine; [see below](#in-ordinary-containers). |
 
 The user must be allowed to pass through each directory above `path`, and no part of `path` may be a symbolic link. If the directory is missing or out of reach, the container does not start.
 
 With `show`, only one class counts for each entry, as in Linux: a directory in one of the user's groups is judged by its group permissions alone. Directories need both read and search permission. Hidden entries are missing from listings and cannot be opened by name. The top of the volume cannot be changed, and has no `.snap`. Below it, the usual permissions apply. An entry that the user can reach only through an ACL stays hidden.
 
-Always include `volume-nocopy`, and use a new volume name for each container: a volume serves one container and disappears when that container stops or fails to start. Under an ordinary runtime the volume appears empty except for the broker's socket.
+Always include `volume-nocopy`, and use a new volume name for each container: a volume serves one container and disappears when that container stops or fails to start. Under an ordinary runtime, the volume appears empty except for the broker's socket unless you add `fuse`.
 
 Each broker is a systemd unit, `cephfs-volume-NAME.service`, with its messages in the journal. It may use 4 GB of memory; to change that, add `--memory-max` to the plugin's command line. `--unit-property` sets any other systemd property. Restarting the plugin does not affect running containers.
 
-## Other volumes
+### In ordinary containers
 
-`virtiofsd-ceph` also serves the directories and volumes of the host that a container mounts. If the container has a user other than root (`docker run --user`), everything in them is done as that user, with the groups from `--group-add`. Root in the guest gets no more than that, and files it makes belong to the user. The container's image is still root's.
+With `volume-opt=fuse=true`, a CephFS volume also works in a container that is not a virtual machine. The plugin then mounts CephFS on the host, and the broker serves it through `/dev/fuse`. As before, the broker holds the key, and does everything as the job's user. It serves that user and root, and nobody else.
 
-So a home directory with mode 0700 works on an NFS server that gives root no rights (`root_squash`):
-
-```
-docker volume create --opt type=nfs --opt o=addr=nfs.example.org,vers=4.2,nosuid,nodev --opt device=:/home nfs_home
-docker run --runtime io.containerd.kata.v2 --user 1001:1001 --group-add 2000 --mount \
-    type=volume,source=nfs_home,target=/home/alice,volume-nocopy,volume-subpath=alice ...
-```
-
-`volume-subpath` needs Docker 26. Mount only what the container is meant to have: it can use all that its user can use there.
-
-- `nosuid`, `nodev` and `noexec` apply in the container if the volume is mounted that way on the host; [see below](#mount-options).
-- If the user cannot be found, or the container runs as root, these volumes are used as root. The first is logged as `Working on volumes as root`. `--volume-user=root` in `virtio_fs_extra_args` asks for that. The mount options above then have no effect.
-- Programs that their user may run but not read do not start from these volumes.
-- File locks work between processes in the VM, not with other machines.
-
-## Mount options
-
-The guest mounts one filesystem for all volumes, so it cannot have `nosuid`, `nodev` or `noexec` for some of them. Instead, it is shown files that these leave nothing to forbid:
-
-- `nosuid`: no file has the setuid or setgid bit, or file capabilities. Directories keep setgid. Changing a file's mode in the container removes the bits.
-- `nodev`: device files belong to no device, and cannot be opened.
-- `noexec`: no file is executable. Scripts and programs still run through an interpreter or loader (`sh script`), or from a copy elsewhere. `chmod +x` works but does not show in the container. `chmod` keeps execute permission for everyone it leaves read permission; it cannot take away only the former.
-
-They bind programs in the container, not someone who controls the guest's kernel.
-
-For a CephFS volume they are options of the volume. For others, they come from the host's mount of the directory given to Docker; filesystems mounted further down in it count as part of it.
+- The mount is always `nosuid` and `nodev`. The other options work as above.
+- In HTCondor, add the option to `DOCKER_VOLUME_DIR_xxx_MOUNT_OPTS`, and leave out Kata's runtime. `htcondor=true` works as it does under Kata.
+- While Ceph does not answer, a process that uses the volume waits. Once it is killed, it ends within about 30 seconds.
+- The container shares the host's kernel, so it is not isolated as a virtual machine is.
 
 ## Use with HTCondor
 
@@ -143,7 +182,7 @@ DOCKER_VOLUME_DIR_CEPH_PROJECTS_MOUNT_IF = $(DOCKER_VOLUME_DIR_CEPH_STAGING_MOUN
 
 ### Home directories and shared data
 
-HTCondor runs a container as the job's user, with that user's groups, so [other volumes](#other-volumes) need only be mounted. For home directories on NFS, create the volume `nfs_home` as above on each execution point, and add:
+HTCondor runs a container as the job's user, with that user's groups, so [volumes other than CephFS](#volumes-under-kata-containers) need only be mounted. For home directories on NFS, create the volume `nfs_home` as above on each execution point, and add:
 
 ```
 DOCKER_VOLUMES = $(DOCKER_VOLUMES) NFS_HOME
@@ -194,34 +233,31 @@ The starter does not remove the container of a failed attempt. The startd does s
 docker container prune -f --filter label=org.htcondorproject=True --filter until=1h
 ```
 
-## Use the plugin without Docker
+## Use with other programs
 
-A program that starts virtual machines itself can call the plugin as Docker does, with [Docker's protocol](https://docs.docker.com/engine/extend/plugins_volume/) on `/run/kata-cephfs/plugin.sock`: `Create`, `Mount`, then `Unmount` and `Remove`.
+A program that starts virtual machines or jobs itself can call the plugin as Docker does, with [Docker's protocol](https://docs.docker.com/engine/extend/plugins_volume/) on `/run/cephfs-broker/plugin.sock`: `Create`, `Mount`, then `Unmount` and `Remove`.
 
 With `report=true`, it learns whether the job's data can be trusted:
 
-- Call `Unmount` after the virtual machine and `virtiofsd-ceph` have ended. If `virtiofsd-ceph` is still connected 5 seconds later, `Unmount` stops the broker and fails: "it was still in use". Otherwise, it answers when all data is in Ceph. If something went wrong, or the data was not written within 45 seconds, `Err` says why, on one line. The [same things](#when-cephfs-fails-under-a-job) count as failures as for `htcondor=true`.
+- Call `Unmount` after the virtual machine and `virtiofsd-job` have ended. If `virtiofsd-job` is still connected 5 seconds later, `Unmount` stops the broker and fails: "it was still in use". Otherwise, it answers when all data is in Ceph. If something went wrong, or the data was not written within 45 seconds, `Err` says why, on one line. The [same things](#when-cephfs-fails-under-a-job) count as failures as for `htcondor=true`.
 - The volume stays until `Remove`. Before that, `Unmount` can be called again, for example if its answer was lost. If the data was only late, it may then succeed.
 - `Remove` does not wait, and does not say whether the data was written.
 - The broker waits for the guest without a time limit, so always end with `Unmount` and `Remove`, even if the virtual machine did not start.
 
 Allow more than 45 seconds for the answer. Docker does not pass it on, so do not use `report` with Docker.
 
-### On the host, without a virtual machine
+### Jobs on the host
 
-With `fuse=true`, the plugin mounts CephFS on the host itself, for a job that runs there in a mount namespace of its own. The broker serves it through `/dev/fuse`. As before, it holds the key, and does everything as the job's user.
+A job that runs on the host, in a mount namespace of its own, can use a volume with [`fuse=true`](#in-ordinary-containers):
 
 - `Mountpoint` is the mount. Only root can reach it. Bind-mount it into the job's namespace. It serves root and the job's user, and nobody else.
 - It is always mounted `nosuid` and `nodev`. `read_only`, `noexec`, `path` and `show` work as above. `peer_uid` can only be the volume's user.
 - With `report=true`, call `Unmount` once all of the job's processes have ended. If the mount is still used anywhere 5 seconds later, that is a failure, and whoever uses it gets errors from then on.
 - End every process that could see the mount, not only the job's process group. Apptainer, for example, leaves a helper in a group of its own. HTCondor ends the job's whole cgroup.
 - Every mount namespace on the host must receive unmounts from it: "slave" or "shared" propagation, as with `unshare --propagation slave`. A private one that was made while the volume was mounted keeps it in use.
-- While Ceph does not answer, a process that uses the mount waits. Once it is killed, it ends within about 30 seconds.
-- Never delete anything in `/run/kata-cephfs/volumes` by hand: what looks like a directory there can be a user's CephFS directory. The plugin itself deletes nothing in a mount.
+- Never delete anything in `/run/cephfs-broker/volumes` by hand: what looks like a directory there can be a user's CephFS directory. The plugin itself deletes nothing in a mount.
 
-Ordinary Docker containers can use such a volume, too. Add `volume-opt=fuse=true` to its `--mount` option, or to `DOCKER_VOLUME_DIR_xxx_MOUNT_OPTS` in HTCondor. `htcondor=true` works as it does under Kata. The container shares the host's kernel, so it is not isolated as a virtual machine is.
-
-## Use without Docker's plugin
+### A broker without the plugin
 
 Start a broker by hand, as root, with a root-owned placeholder directory:
 
@@ -235,16 +271,16 @@ mkdir -m 0755 /run/example
 
 Once it prints `READY`, bind-mount the placeholder into one container. The broker exits when the VM does, on SIGTERM, or if no VM connects within `--connect-timeout` seconds. Do not SIGKILL it: Ceph then keeps its locks and cached state until the session times out, and other clients of the same files wait.
 
-### Without root
+### virtiofsd-job without root
 
-`virtiofsd-ceph` can also run as the job's user, for example for a virtual machine that libvirt starts. Give the broker that user's number with `--peer-uid`. It then accepts only that user, and hands the placeholder and its socket over to them. It does not take back a placeholder that it has given away, so make a new one for each broker.
+`virtiofsd-job` can also run as the job's user, for example for a virtual machine that libvirt starts. Give the broker that user's number with `--peer-uid`. It then accepts only that user, and hands the placeholder and its socket over to them. It does not take back a placeholder that it has given away, so make a new one for each broker.
 
-Start `virtiofsd-ceph` with `--sandbox=namespace`. The placeholder must be in the shared directory or one level further down, not the shared directory itself. The broker leaves if nobody has looked at the placeholder within `--connect-timeout` seconds.
+Start `virtiofsd-job` with `--sandbox=namespace`. The placeholder must be in the shared directory or one level further down, not the shared directory itself. The broker leaves if nobody has looked at the placeholder within `--connect-timeout` seconds.
 
-Where the host does not allow user namespaces, a launcher that runs as root can build the sandbox instead, and start `virtiofsd-ceph` in it as the job's user with `--sandbox=none`. Use this only as a fallback: `virtiofsd-ceph` then does not isolate itself, and relies on the launcher for that. The launcher must:
+Where the host does not allow user namespaces, a launcher that runs as root can build the sandbox instead, and start `virtiofsd-job` in it as the job's user with `--sandbox=none`. Use this only as a fallback: `virtiofsd-job` then does not isolate itself, and relies on the launcher for that. The launcher must:
 
 - give it its own mount, PID, network and IPC namespaces, and a root directory that holds only the shared directory, `/proc` and a read-only `/usr`;
-- drop all capabilities and set `no_new_privs` before it starts `virtiofsd-ceph`;
+- drop all capabilities and set `no_new_privs` before it starts `virtiofsd-job`;
 - raise the open-file limit first, as the job's user cannot;
 - add `squash-host` rules to `--translate-uid` and `--translate-gid` for every number except the job's, so that other owners and groups appear as 65534.
 
@@ -256,7 +292,7 @@ With `--translate-gid`, all groups in the broker's `--groups` appear as the job'
 
 Root in the guest can do no more in CephFS than the job's user can, because the broker checks every request.
 
-A guest that takes over `virtiofsd-ceph` gets no key and no network, and in CephFS still only what the job's user can do. Its sandbox holds it to the VM's shared directory, which includes the other directories mounted into the container. There it can read and change files of any owner, as Kata's own virtiofsd can: that it otherwise works as the container's user holds only until then. An NFS server with `root_squash` does not stop it either, since it can claim to be any user. Where the host allows user namespaces, it is root only inside one, with no power over the rest of the host. Otherwise it logs `Continuing without a user namespace` and runs as the host's root with six capabilities.
+A guest that takes over `virtiofsd-job` gets no key and no network, and in CephFS still only what the job's user can do. Its sandbox holds it to the VM's shared directory, which includes the other directories mounted into the container. There it can read and change files of any owner, as Kata's own virtiofsd can: that it otherwise works as the container's user holds only until then. An NFS server with `root_squash` does not stop it either, since it can claim to be any user. Where the host allows user namespaces, it is root only inside one, with no power over the rest of the host. Otherwise it logs `Continuing without a user namespace` and runs as the host's root with six capabilities.
 
 A guest that goes on to take over `cephfs-broker` gets the key. Ceph's path restrictions cover metadata only: with the usual `allow rw tag cephfs data=<fs>` capability, that key can read and write all file data in the filesystem. `path` does not limit the key either. Use a separate key for these volumes, limited to the needed pools or namespaces. Give it no `s` flag, unless users should be able to make and delete snapshots through `.snap`.
 
@@ -296,15 +332,15 @@ It writes only in a new directory in the share, which it removes. If the host ha
 ## Development
 
 ```
-docker build -t kata-cephfs-dev dev
-docker build -t kata-cephfs-dev20 -f dev/Dockerfile.ceph20 dev
+docker build -t job-volumes-dev dev
+docker build -t job-volumes-dev20 -f dev/Dockerfile.ceph20 dev
 dev/run dev/test    # broker tests against a throwaway Ceph cluster
-KATA_CEPHFS_IMAGE=kata-cephfs-dev20 dev/run dev/test # the same with the Ceph release of the packages
+JOB_VOLUMES_IMAGE=job-volumes-dev20 dev/run dev/test # the same with the Ceph release of the packages
 dev/run dev/e2e     # the same cluster, from inside a QEMU guest
-dev/run dev/e2e --user-router # the same with virtiofsd-ceph run by the job's user
+dev/run dev/e2e --user-router # the same with virtiofsd-job run by the job's user
 dev/plugin-test RPM # the packaged plugin with Docker and systemd on the EL release it is for
 dev/htcondor-test RPM # Docker universe jobs in a small HTCondor pool, set up as above
 dev/kata-test RPM KATA-RPM # a container under Kata; needs x86_64 with KVM
 ```
 
-CI runs all of these. Publishing a GitHub release attaches that version's RPMs to it.
+`RPM` is the `cephfs-broker` package, with the others next to it. CI runs all of these. Publishing a GitHub release attaches that version's RPMs to it.

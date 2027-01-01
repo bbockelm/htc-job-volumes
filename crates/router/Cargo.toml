@@ -1,5 +1,5 @@
 [package]
-name = "virtiofsd-ceph"
+name = "virtiofsd-job"
 version.workspace = true
 edition.workspace = true
 license = "Apache-2.0 AND BSD-3-Clause"

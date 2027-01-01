@@ -2,14 +2,14 @@
 # Run a command in the dev image. The capabilities are what virtiofsd's own
 # sandbox needs (new namespaces, mounts, file handles), and its own /proc needs one
 # that Docker has not covered in part. Nothing is shared with the host but this
-# directory. KATA_CEPHFS_IMAGE names another image, such as kata-cephfs-dev20.
+# directory. JOB_VOLUMES_IMAGE names another image, such as job-volumes-dev20.
 set -e
-image=${KATA_CEPHFS_IMAGE:-kata-cephfs-dev}
-suffix=${image#kata-cephfs-dev}
+image=${JOB_VOLUMES_IMAGE:-job-volumes-dev}
+suffix=${image#job-volumes-dev}
 here=$(cd "$(dirname "$0")/.." && pwd)
-exec docker run --rm --init $KATA_CEPHFS_DOCKER_ARGS \
+exec docker run --rm --init $JOB_VOLUMES_DOCKER_ARGS \
   --cap-add SYS_ADMIN --cap-add SYS_RESOURCE --cap-add DAC_READ_SEARCH --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
   --security-opt systempaths=unconfined \
   --ulimit nofile=1048576 --shm-size 1g \
-  -v "$here":/work -v "kata-cephfs-target$suffix":/work/target -v "kata-cephfs-cargo$suffix":/opt/cargo/registry \
+  -v "$here":/work -v "job-volumes-target$suffix":/work/target -v "job-volumes-cargo$suffix":/opt/cargo/registry \
   "$image" "$@"

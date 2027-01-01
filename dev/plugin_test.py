@@ -1,8 +1,8 @@
 """Runs in the Enterprise Linux container of dev/plugin-test."""
 import http.client, json, os, re, socket, stat, subprocess, sys, threading, time
 
-CONF = "/etc/kata-cephfs.conf"
-STATE = "/run/kata-cephfs/volumes"
+CONF = "/etc/cephfs-broker.conf"
+STATE = "/run/cephfs-broker/volumes"
 IMAGE = "busybox"
 
 
@@ -217,7 +217,7 @@ def ask(method, name, **opts):
     c = http.client.HTTPConnection("plugin", timeout=60)
     c.sock = socket.socket(socket.AF_UNIX)
     c.sock.settimeout(60)
-    c.sock.connect("/run/kata-cephfs/plugin.sock")
+    c.sock.connect("/run/cephfs-broker/plugin.sock")
     c.request("POST", f"/VolumeDriver.{method}", json.dumps({"Name": name, "ID": "1", "Opts": opts}))
     return json.loads(c.getresponse().read()).get("Err", "")
 
@@ -661,7 +661,8 @@ def test_fuse_with_docker():
 wait("systemd", lambda: run("systemctl", "is-active", "docker", ok=None) == "active", 60)
 # As on a real host, where systemd does this at boot.
 run("mount", "--make-rshared", "/")
-run("rpm", "-i", "/tmp/kata-cephfs.rpm")
+# All that a host without virtual machines needs.
+run("rpm", "-i", "/tmp/cephfs-broker.rpm")
 run("groupadd", "-g", "2000", "project")
 for name, uid in (("alice", "1001"), ("bob", "1002")):
     run("useradd", "-M", "-u", uid, "-G", "project", name)
@@ -679,5 +680,5 @@ for name, test in list(globals().items()):
         test()
         print("ok", name, flush=True)
 run("systemctl", "restart", "docker")
-run("rpm", "-e", "kata-cephfs")
+run("rpm", "-e", "cephfs-broker")
 print("ok package removed; no leaks:", os.listdir(STATE))

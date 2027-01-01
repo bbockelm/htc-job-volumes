@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run virtiofsd-ceph as the job's user, as a launcher for ordinary VMs would.
+"""Run virtiofsd-job as the job's user, as a launcher for ordinary VMs would.
 
 The launcher opens the shared directory as that user and starts the router in it.
 Needs a running cluster (dev/ceph-start, dev/populate.py). One guest has a share
@@ -59,7 +59,7 @@ def share(tag, *args):
         os.setresgid(U, U, U)
         os.setresuid(U, U, U)
         os.chdir(where)
-    procs.append(subprocess.Popen([BIN + "/virtiofsd-ceph", f"--fd={fd}", "--shared-dir=.", "--sandbox=namespace", *args],
+    procs.append(subprocess.Popen([BIN + "/virtiofsd-job", f"--fd={fd}", "--shared-dir=.", "--sandbox=namespace", *args],
                                   pass_fds=[fd], preexec_fn=become))
     listener.close()
     shares.append((tag, sock))

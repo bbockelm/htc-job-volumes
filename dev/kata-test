@@ -1,19 +1,16 @@
 #!/bin/sh
 # Run a Docker container under Kata itself, with a CephFS volume. Needs an
 # x86_64 host with KVM and the vhost_vsock and vhost_net modules:
-#   dev/kata-test KATA-CEPHFS-RPM KATA-CONTAINERS-STATIC-RPM
+#   dev/kata-test CEPHFS-BROKER-RPM KATA-CONTAINERS-STATIC-RPM
 set -e
 . "$(dirname "$0")/el.sh"
 docker cp -q "$2" $id-el:/tmp/kata.rpm
 docker exec -i $id-el sh -s <<'SCRIPT'
 until systemctl is-active -q docker; do sleep 1; done
 set -e
-rpm -i /tmp/kata.rpm /tmp/kata-cephfs.rpm
+# Without CephFS at first.
+rpm -i /tmp/kata.rpm /tmp/virtiofsd-job.rpm /tmp/htc-job-volumes-kata.rpm
 groupadd -g 2000 project && useradd -M -u 1001 -G project alice
-printf '%s\n' 'T_PATH = /shared/alice' 'T_CEPH_CLIENT = admin' 'T_CEPH_FS = cephfs' \
-	'T_CEPH_KEYRING = /etc/ceph/ceph.client.admin.keyring' >> /etc/kata-cephfs.conf
-systemctl enable -q --now cephfs-volume-plugin.socket
-mkdir -p /ceph && ceph-fuse --id admin --client_fs cephfs /ceph >/dev/null 2>&1
 docker pull -q busybox
 
 bad=0
@@ -40,18 +37,24 @@ for mb in 256 4096; do
 	check "the whole memory limit is available" yes "$([ "$got" -ge $mb ] && echo yes)"
 done
 check "names resolve" yes "$(kata busybox sh -c 'nslookup github.com >/dev/null 2>&1 && echo yes')"
-check "job writes and reads CephFS" "hello 1001" \
-	"$(kata --user 1001:1001 --mount "$(volume v1)" busybox sh -c 'echo hello > /data/k && echo $(cat /data/k) $(stat -c %u /data/k)')"
-check "data reached Ceph" "hello 1001" "$(cat /ceph/shared/alice/k) $(stat -c %u /ceph/shared/alice/k)"
-echo from-outside > /ceph/shared/alice/o && chown 1001 /ceph/shared/alice/o
-check "job sees outside changes" from-outside "$(kata --user 1001:1001 --mount "$(volume v2)" busybox cat /data/o)"
 mkdir /srv/v && echo secret > /srv/v/other && chown 1002 /srv/v/other && chmod 600 /srv/v/other && chmod 777 /srv/v
 docker run -d --name user --runtime io.containerd.kata.v2 --user 1001:1001 -v /srv/v:/v busybox sleep 120 >/dev/null
 check "guest root has the user's rights in volumes" "denied 1001" "$(timeout 60 docker exec -u 0 user sh -c \
 	'cat /v/other 2>/dev/null || echo denied; echo x > /v/new' | xargs) $(stat -c %u /srv/v/new)"
 docker rm -f user >/dev/null
-i=0; while [ -n "$(ls -A /run/kata-cephfs/volumes)" ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
-check "nothing is left behind" "" "$(ls -A /run/kata-cephfs/volumes)"
+
+rpm -i /tmp/cephfs-broker.rpm
+printf '%s\n' 'T_PATH = /shared/alice' 'T_CEPH_CLIENT = admin' 'T_CEPH_FS = cephfs' \
+	'T_CEPH_KEYRING = /etc/ceph/ceph.client.admin.keyring' >> /etc/cephfs-broker.conf
+systemctl enable -q --now cephfs-volume-plugin.socket
+mkdir -p /ceph && ceph-fuse --id admin --client_fs cephfs /ceph >/dev/null 2>&1
+check "job writes and reads CephFS" "hello 1001" \
+	"$(kata --user 1001:1001 --mount "$(volume v1)" busybox sh -c 'echo hello > /data/k && echo $(cat /data/k) $(stat -c %u /data/k)')"
+check "data reached Ceph" "hello 1001" "$(cat /ceph/shared/alice/k) $(stat -c %u /ceph/shared/alice/k)"
+echo from-outside > /ceph/shared/alice/o && chown 1001 /ceph/shared/alice/o
+check "job sees outside changes" from-outside "$(kata --user 1001:1001 --mount "$(volume v2)" busybox cat /data/o)"
+i=0; while [ -n "$(ls -A /run/cephfs-broker/volumes)" ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
+check "nothing is left behind" "" "$(ls -A /run/cephfs-broker/volumes)"
 if [ $bad != 0 ]; then
 	ls -l /dev/kvm /dev/vhost-vsock /dev/vhost-net
 	journalctl --no-pager -n 80

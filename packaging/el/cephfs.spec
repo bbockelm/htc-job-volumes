@@ -1,1 +1,1 @@
-unix:///run/kata-cephfs/plugin.sock
+unix:///run/cephfs-broker/plugin.sock
