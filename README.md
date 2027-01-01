@@ -226,6 +226,13 @@ Once it prints `READY`, bind-mount the placeholder into one container. The broke
 
 Start `virtiofsd-ceph` with `--sandbox=namespace`. The placeholder must be in the shared directory or one level further down, not the shared directory itself. The broker leaves if nobody has looked at the placeholder within `--connect-timeout` seconds.
 
+Where the host does not allow user namespaces, a launcher that runs as root can build the sandbox instead, and start `virtiofsd-ceph` in it as the job's user with `--sandbox=none`. Use this only as a fallback: `virtiofsd-ceph` then does not isolate itself, and relies on the launcher for that. The launcher must:
+
+- give it its own mount, PID, network and IPC namespaces, and a root directory that holds only the shared directory, `/proc` and a read-only `/usr`;
+- drop all capabilities and set `no_new_privs` before it starts `virtiofsd-ceph`;
+- raise the open-file limit first, as the job's user cannot;
+- add `squash-host` rules to `--translate-uid` and `--translate-gid` for every number except the job's, so that other owners and groups appear as 65534.
+
 `--uid-map`, `--gid-map`, `--translate-uid` and `--translate-gid` apply to CephFS as they do to other directories. A file's owner or group that has no name in the user namespace appears as 65534.
 
 With `--translate-gid`, all groups in the broker's `--groups` appear as the job's main group. The guest's kernel then allows its user what the job may do as a member of any of them. `ls -l` does not tell them apart, and a file cannot be moved from one to another in the guest.
