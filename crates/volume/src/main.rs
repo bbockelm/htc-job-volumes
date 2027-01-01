@@ -30,10 +30,10 @@ const MAX_BODY: u64 = 1 << 20;
 #[command(version, about = "Docker volume plugin for CephFS in virtual machine containers")]
 struct Opt {
     /// Describes the shares that volumes can use
-    #[arg(long, default_value = "/etc/kata-cephfs.conf")]
+    #[arg(long, default_value = "/etc/cephfs-broker.conf")]
     config: PathBuf,
     /// Holds a directory for each volume
-    #[arg(long, default_value = "/run/kata-cephfs/volumes")]
+    #[arg(long, default_value = "/run/cephfs-broker/volumes")]
     state: PathBuf,
     #[arg(long, default_value = "/usr/libexec/cephfs-broker")]
     broker: PathBuf,

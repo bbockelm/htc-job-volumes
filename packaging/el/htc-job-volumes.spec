@@ -1,25 +1,49 @@
-# Debug information is stripped into the usual -debuginfo package.
+# Debug information is stripped into the usual -debuginfo packages.
 %global kataconf %{_sysconfdir}/kata-containers/runtime-rs/config.d
 
-Name:           kata-cephfs
-Version:        0.3.0
+Name:           htc-job-volumes
+Version:        0.4.0
 Release:        1%{?dist}
-Summary:        CephFS volumes for Kata Containers through per-job libcephfs brokers
+Summary:        Storage for jobs, with no more rights than the job's user
 License:        Apache-2.0 AND BSD-3-Clause
 Source0:        %{name}-%{version}.tar.gz
 ExclusiveArch:  x86_64 aarch64
 BuildRequires:  cargo, rust, gcc, clang-devel
 BuildRequires:  libcephfs-devel, libseccomp-devel, libcap-ng-devel
 BuildRequires:  systemd-rpm-macros
+
+%description
+Storage for jobs in containers and virtual machines, with no more rights than
+the job's user has.
+
+%package -n cephfs-broker
+Summary:        CephFS volumes for jobs that must not get the Ceph key
+Obsoletes:      kata-cephfs < 0.4.0
 %{?systemd_requires}
 %if 0%{?rhel} == 9
 %{?sysusers_requires_compat}
 %endif
 
-%description
-cephfs-broker holds one job's CephFS mount and Ceph key. virtiofsd-ceph
-replaces virtiofsd and shows brokers' directories to the guest.
-cephfs-volume-plugin starts a broker for each Docker volume that needs one.
+%description -n cephfs-broker
+cephfs-broker holds one job's CephFS mount and Ceph key. cephfs-volume-plugin
+starts one for each Docker volume that needs it.
+
+%package -n virtiofsd-job
+Summary:        virtiofsd that works as the job's user
+Obsoletes:      kata-cephfs < 0.4.0
+
+%description -n virtiofsd-job
+Serves the volumes of a virtual machine with the rights of the user whose job
+runs in it, and the CephFS directories of cephfs-broker.
+
+%package kata
+Summary:        Have Kata Containers use virtiofsd-job
+Requires:       virtiofsd-job%{?_isa} = %{version}-%{release}
+Obsoletes:      kata-cephfs < 0.4.0
+
+%description kata
+Settings that have Kata Containers use virtiofsd-job in place of its own
+virtiofsd.
 
 %prep
 %autosetup
@@ -29,47 +53,81 @@ cargo build --release --locked --workspace
 
 %install
 install -D -m 0755 ${CARGO_TARGET_DIR:-target}/release/cephfs-broker %{buildroot}%{_libexecdir}/cephfs-broker
-install -D -m 0755 ${CARGO_TARGET_DIR:-target}/release/virtiofsd-ceph %{buildroot}%{_libexecdir}/virtiofsd-ceph
+install -D -m 0755 ${CARGO_TARGET_DIR:-target}/release/virtiofsd-job %{buildroot}%{_libexecdir}/virtiofsd-job
 install -D -m 0755 ${CARGO_TARGET_DIR:-target}/release/cephfs-volume-plugin %{buildroot}%{_libexecdir}/cephfs-volume-plugin
 install -D -m 0644 -t %{buildroot}%{_unitdir} packaging/el/cephfs-volume-plugin.socket packaging/el/cephfs-volume-plugin.service
 install -D -m 0644 packaging/el/cephfs.spec %{buildroot}%{_prefix}/lib/docker/plugins/cephfs.spec
-install -D -m 0644 packaging/el/kata-cephfs.conf %{buildroot}%{_sysconfdir}/kata-cephfs.conf
-install -D -m 0644 packaging/el/50-cephfs.toml %{buildroot}%{kataconf}/50-cephfs.toml
-install -D -m 0644 packaging/el/sysusers.conf %{buildroot}%{_sysusersdir}/%{name}.conf
+install -D -m 0644 packaging/el/cephfs-broker.conf %{buildroot}%{_sysconfdir}/cephfs-broker.conf
+install -D -m 0644 packaging/el/50-virtiofsd-job.toml %{buildroot}%{kataconf}/50-virtiofsd-job.toml
+install -D -m 0644 packaging/el/sysusers.conf %{buildroot}%{_sysusersdir}/cephfs-broker.conf
 
+%pre -n cephfs-broker
 %if 0%{?rhel} == 9
-%pre
 %sysusers_create_compat %{_builddir}/%{name}-%{version}/packaging/el/sysusers.conf
 %endif
+# For the trigger below: both %%post and the old package turn the plugin off.
+if [ $1 -eq 1 ] && systemctl is-enabled --quiet cephfs-volume-plugin.socket 2>/dev/null; then
+	touch /run/cephfs-volume-plugin.was-enabled
+fi
+:
 
-%post
+%post -n cephfs-broker
 %systemd_post cephfs-volume-plugin.socket
 
-%preun
+%preun -n cephfs-broker
 %systemd_preun cephfs-volume-plugin.socket cephfs-volume-plugin.service
 
-%postun
+%postun -n cephfs-broker
 %systemd_postun_with_restart cephfs-volume-plugin.service
 
-%files
-%license LICENSE-APACHE LICENSE-BSD-3-Clause
+# After the package that this one replaces is gone. It leaves its configuration
+# file behind if that was changed.
+%triggerpostun -n cephfs-broker -- kata-cephfs < 0.4.0
+old=%{_sysconfdir}/kata-cephfs.conf.rpmsave new=%{_sysconfdir}/cephfs-broker.conf
+if [ $2 -eq 0 ] && [ -f $old ] && ! grep -q '^[^#]' $new; then
+	mv $old $new && echo "$old is now $new"
+fi
+if [ -e /run/cephfs-volume-plugin.was-enabled ]; then
+	rm /run/cephfs-volume-plugin.was-enabled
+	systemctl daemon-reload
+	systemctl enable --quiet --now cephfs-volume-plugin.socket
+	# Until it restarts, Docker calls the plugin where it first found it.
+	ln -sfn /run/cephfs-broker/plugin.sock /run/kata-cephfs/plugin.sock
+fi
+:
+
+%files -n cephfs-broker
+%license LICENSE-APACHE
 %doc README.md
 %{_libexecdir}/cephfs-broker
-%{_libexecdir}/virtiofsd-ceph
 %{_libexecdir}/cephfs-volume-plugin
 %{_unitdir}/cephfs-volume-plugin.socket
 %{_unitdir}/cephfs-volume-plugin.service
 %dir %{_prefix}/lib/docker
 %dir %{_prefix}/lib/docker/plugins
 %{_prefix}/lib/docker/plugins/cephfs.spec
-%config(noreplace) %{_sysconfdir}/kata-cephfs.conf
+%config(noreplace) %{_sysconfdir}/cephfs-broker.conf
+%{_sysusersdir}/cephfs-broker.conf
+
+%files -n virtiofsd-job
+%license LICENSE-APACHE LICENSE-BSD-3-Clause
+%doc README.md
+%{_libexecdir}/virtiofsd-job
+
+%files kata
+%license LICENSE-APACHE
 %dir %{_sysconfdir}/kata-containers
 %dir %{_sysconfdir}/kata-containers/runtime-rs
 %dir %{kataconf}
-%config(noreplace) %{kataconf}/50-cephfs.toml
-%{_sysusersdir}/%{name}.conf
+%config(noreplace) %{kataconf}/50-virtiofsd-job.toml
 
 %changelog
+* Fri Jan 01 2027 htc-job-volumes maintainers - 0.4.0-1
+- Rename kata-cephfs to htc-job-volumes, and split it into cephfs-broker,
+  virtiofsd-job and htc-job-volumes-kata
+- Rename virtiofsd-ceph to virtiofsd-job, /etc/kata-cephfs.conf to
+  /etc/cephfs-broker.conf, and /run/kata-cephfs to /run/cephfs-broker
+
 * Fri Jan 01 2027 kata-cephfs maintainers - 0.3.0-1
 - Add the fuse option, which mounts CephFS on the host for ordinary containers
   and other jobs that run there

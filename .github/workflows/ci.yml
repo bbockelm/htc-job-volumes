@@ -26,7 +26,7 @@ jobs:
         with:
           context: dev
           load: true
-          tags: kata-cephfs-dev
+          tags: job-volumes-dev
           cache-from: type=gha
           cache-to: type=gha,mode=max,ignore-error=true
       - run: dev/run cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -37,10 +37,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      KATA_CEPHFS_IMAGE: kata-cephfs-dev20
+      JOB_VOLUMES_IMAGE: job-volumes-dev20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: docker build -t kata-cephfs-dev20 -f dev/Dockerfile.ceph20 dev
+      - run: docker build -t job-volumes-dev20 -f dev/Dockerfile.ceph20 dev
       - run: dev/run dev/test
 
   guest:
@@ -48,7 +48,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      KATA_CEPHFS_DOCKER_ARGS: --device /dev/kvm
+      JOB_VOLUMES_DOCKER_ARGS: --device /dev/kvm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - *buildx
@@ -75,7 +75,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rpm-el${{ matrix.el }}
-          path: out/x86_64/kata-cephfs-*.rpm
+          path: out/x86_64/*.rpm
           if-no-files-found: error
 
   plugin:
@@ -95,7 +95,7 @@ jobs:
         with:
           name: rpm-el${{ matrix.el }}
           path: rpm
-      - run: dev/plugin-test rpm/kata-cephfs-[0-9]*.x86_64.rpm
+      - run: dev/plugin-test rpm/cephfs-broker-[0-9]*.x86_64.rpm
 
   htcondor:
     name: HTCondor tests on EL${{ matrix.el }}
@@ -114,7 +114,7 @@ jobs:
         with:
           name: rpm-el${{ matrix.el }}
           path: rpm
-      - run: dev/htcondor-test rpm/kata-cephfs-[0-9]*.x86_64.rpm
+      - run: dev/htcondor-test rpm/cephfs-broker-[0-9]*.x86_64.rpm
 
   kata:
     name: Kata (experimental)
@@ -143,6 +143,6 @@ jobs:
           packaging/build-kata tarball/*.tar.zst built
           mkdir -p kata-rpm && cp "$(find built -name 'kata-containers-static-*.rpm')" kata-rpm/
       - run: sudo modprobe -a kvm vhost_vsock vhost_net && ls -l /dev/kvm /dev/vhost-vsock /dev/vhost-net
-      - run: dev/kata-test rpm/kata-cephfs-[0-9]*.x86_64.rpm kata-rpm/*.rpm
+      - run: dev/kata-test rpm/cephfs-broker-[0-9]*.x86_64.rpm kata-rpm/*.rpm
       - if: always()
-        run: dev/htcondor-test rpm/kata-cephfs-[0-9]*.x86_64.rpm kata-rpm/*.rpm
+        run: dev/htcondor-test rpm/cephfs-broker-[0-9]*.x86_64.rpm kata-rpm/*.rpm

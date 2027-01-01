@@ -190,7 +190,7 @@ try:
         json.dump({"ociVersion": "1.2.0", "process": {"user": user}, "mounts": [{"source": data}]}, f)
     # Kata's arguments, plus its default extra ones and a larger thread pool.
     fsd = subprocess.Popen(
-        [BIN + "/virtiofsd-ceph", "--cache=auto", "--shared-dir=" + share, f"--fd={fd}",
+        [BIN + "/virtiofsd-job", "--cache=auto", "--shared-dir=" + share, f"--fd={fd}",
          "--thread-pool-size=256", "--announce-submounts", *(["--xattr"] if XATTR else [])], pass_fds=[fd], cwd=bundle)
     procs.append(fsd)
     listener.close()
@@ -228,9 +228,9 @@ try:
         if "daemons" not in globals() and "GUEST ok job_user_can_work" in line:
             # The guest-facing process: no network, no route to the key.
             daemons = [p for p in glob.glob("/proc/[0-9]*/ns/net")
-                       if os.path.basename(os.path.realpath(os.path.dirname(os.path.dirname(p)) + "/exe")) == "virtiofsd-ceph"
+                       if os.path.basename(os.path.realpath(os.path.dirname(os.path.dirname(p)) + "/exe")) == "virtiofsd-job"
                        and os.readlink(p) != os.readlink("/proc/self/ns/net")]
-            assert daemons, "virtiofsd-ceph is not in its own network namespace"
+            assert daemons, "virtiofsd-job is not in its own network namespace"
             pid = daemons[0].split("/")[2]
             links = subprocess.run(["nsenter", "-t", pid, "-n", "cat", "/proc/net/dev"], capture_output=True, text=True).stdout
             assert not [l for l in links.splitlines()[2:] if not l.strip().startswith(("lo:", "tunl", "sit", "gre", "erspan", "ip_vti", "ip6", "gretap"))], links
@@ -245,7 +245,7 @@ try:
             print("HOST ok router has no network and cannot see the keyring")
     qemu.wait()
     assert " 0 failed" in result, "guest tests failed: " + (result or "no result")
-    for name, p in (("virtiofsd-ceph", fsd), ("broker", rw), ("broker of one directory", mine), ("broker of projects", projects)):
+    for name, p in (("virtiofsd-job", fsd), ("broker", rw), ("broker of one directory", mine), ("broker of projects", projects)):
         assert p.wait(timeout=30) == 0, f"{name} exited with {p.returncode}"
     print("HOST ok daemons exited by themselves")
     for path in host_files:

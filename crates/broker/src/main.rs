@@ -30,7 +30,7 @@ const LEAVE_TIMEOUT: i32 = 5;
 type Fallible<T> = Result<T, String>;
 
 #[derive(Parser)]
-#[command(version, about = "Serve one job's CephFS directory to virtiofsd-ceph, or as a FUSE filesystem")]
+#[command(version, about = "Serve one job's CephFS directory to virtiofsd-job, or as a FUSE filesystem")]
 struct Opt {
     /// Placeholder directory; the socket is created inside it
     #[arg(long)]

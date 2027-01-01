@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Check a CephFS volume from inside a virtual machine, without Kata.
 
-Run as root on a host with the kata-cephfs and kata-containers-static packages
+Run as root on a host with the cephfs-broker, virtiofsd-job and kata-containers-static packages
 and the volume plugin enabled:
 
     vm-check --share SHARE --user USER
 
 Docker's volume plugin mounts the share, and a small VM built from Kata's QEMU
-and kernel uses it through virtiofsd-ceph. All files are written as USER in one
+and kernel uses it through virtiofsd-job. All files are written as USER in one
 new directory in the share, which is removed at the end. If the share is also
 mounted on the host, the same work is timed there for comparison.
 """
@@ -23,7 +23,7 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-STATE = "/run/kata-cephfs/volumes"
+STATE = "/run/cephfs-broker/volumes"
 
 # Timed the same way in the guest and on the host. Runs in an empty directory.
 SMALL_FILES = r"""
@@ -156,7 +156,7 @@ def main():
     ap.add_argument("--size", type=int, default=1024, help="MiB to write and read each way (default: %(default)s)")
     ap.add_argument("--files", type=int, default=500, help="small files to create (default: %(default)s)")
     ap.add_argument("--cpus", type=int, default=4)
-    ap.add_argument("--config", default="/etc/kata-cephfs.conf")
+    ap.add_argument("--config", default="/etc/cephfs-broker.conf")
     ap.add_argument("--image", default="almalinux:10", help="container image that holds the volume")
     ap.add_argument("--qemu", default="/opt/kata/bin/qemu-system-x86_64")
     ap.add_argument("--kernel", default="/opt/kata/share/kata-containers/vmlinux.container")
@@ -167,10 +167,10 @@ def main():
     if os.geteuid() != 0:
         raise SystemExit("run this as root")
     initrd = HERE + "/initramfs.gz"
-    for path in (opt.qemu, opt.kernel, initrd, "/usr/libexec/virtiofsd-ceph", *([] if opt.tcg else ["/dev/kvm"])):
+    for path in (opt.qemu, opt.kernel, initrd, "/usr/libexec/virtiofsd-job", *([] if opt.tcg else ["/dev/kvm"])):
         if not os.path.exists(path):
             raise SystemExit(f"{path} is missing")
-    if not os.path.exists("/run/kata-cephfs/plugin.sock"):
+    if not os.path.exists("/run/cephfs-broker/plugin.sock"):
         raise SystemExit("first run: systemctl enable --now cephfs-volume-plugin.socket")
     os.umask(0o022)  # the guest user must reach what is shared
     user = pwd.getpwnam(opt.user)
@@ -206,7 +206,7 @@ def main():
         listener.listen(1)
         log = open(top + "/virtiofsd.log", "w+")
         fd = listener.fileno()
-        fsd = subprocess.Popen(["/usr/libexec/virtiofsd-ceph", "--cache=auto", f"--shared-dir={share}", f"--fd={fd}",
+        fsd = subprocess.Popen(["/usr/libexec/virtiofsd-job", "--cache=auto", f"--shared-dir={share}", f"--fd={fd}",
                                 "--thread-pool-size=256", "--announce-submounts"], pass_fds=[fd], stderr=log)
         listener.close()
         os.mkdir(f"{share}/{volume}")
@@ -250,9 +250,9 @@ def main():
 
         ends = {}
         try:
-            ends["virtiofsd-ceph leaves with the VM"] = fsd.wait(30) == 0
+            ends["virtiofsd-job leaves with the VM"] = fsd.wait(30) == 0
         except subprocess.TimeoutExpired:
-            ends["virtiofsd-ceph leaves with the VM"] = False
+            ends["virtiofsd-job leaves with the VM"] = False
         run("docker", "rm", "-f", name)
         unit = f"cephfs-volume-{name}.service"
         for _ in range(60):
@@ -276,7 +276,7 @@ def main():
                 print(f"{key:8}{perf.get(key, '-'):>8}{theirs:>8}  {label}")
         if not passed:
             log.seek(0)
-            print("\nvirtiofsd-ceph:\n" + log.read()[-3000:])
+            print("\nvirtiofsd-job:\n" + log.read()[-3000:])
             subprocess.run(["journalctl", "--no-pager", "-n", "20", "-u", unit])
         print("\nPASSED" if passed else "\nFAILED")
     finally:

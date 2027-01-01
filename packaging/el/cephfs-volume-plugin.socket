@@ -3,7 +3,7 @@ Description=Docker volume plugin for CephFS (socket)
 Before=docker.service
 
 [Socket]
-ListenStream=/run/kata-cephfs/plugin.sock
+ListenStream=/run/cephfs-broker/plugin.sock
 SocketMode=0600
 DirectoryMode=0700
 
