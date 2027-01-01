@@ -1,10 +1,11 @@
 //! A volume is a directory: `options` holds what Docker asked for and `mnt` is
 //! the broker's placeholder. `mounting` is there while Docker waits for a mount.
 //! `report` is where the broker says how it went. `scratch` names the directory
-//! of the HTCondor job that has to know.
+//! of the HTCondor job that has to know. With the fuse option, `mnt` is where
+//! CephFS itself is mounted, and the placeholder is `broker`.
 //! Its broker is a systemd unit named after it.
 
-use crate::{config, htcondor, Fallible, Opt};
+use crate::{config, delete, fuse, htcondor, Fallible, Opt};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, DirBuilder};
@@ -204,7 +205,7 @@ impl Volumes {
     pub fn create(&self, name: &str, opts: &HashMap<String, String>) -> Fallible<()> {
         let dir = self.dir(name)?;
         for key in opts.keys() {
-            if !["share", "user", "path", "show", "read_only", "nosuid", "nodev", "noexec", "peer_uid", "htcondor", "report"].contains(&key.as_str()) {
+            if !["share", "user", "path", "show", "read_only", "nosuid", "nodev", "noexec", "peer_uid", "htcondor", "report", "fuse"].contains(&key.as_str()) {
                 return Err(format!("unknown option {key}"));
             }
         }
@@ -213,7 +214,7 @@ impl Volumes {
                 return Err(format!("option {key} is required"));
             }
         }
-        for key in ["read_only", "nosuid", "nodev", "noexec", "htcondor", "report"] {
+        for key in ["read_only", "nosuid", "nodev", "noexec", "htcondor", "report", "fuse"] {
             if opts.get(key).is_some_and(|v| v != "true" && v != "false") {
                 return Err(format!("option {key} must be true or false"));
             }
@@ -229,8 +230,11 @@ impl Volumes {
         }
         // Report mistakes now rather than when the container starts.
         config::share(&self.opt.config, &opts["share"])?;
-        look_up(&opts["user"])?;
-        opts.get("peer_uid").map(|v| peer(v)).transpose()?;
+        let user = look_up(&opts["user"])?;
+        let peer = opts.get("peer_uid").map(|v| peer(v)).transpose()?;
+        if is_set(opts, "fuse") && peer.is_some_and(|uid| uid != user.uid) {
+            return Err("with option fuse, peer_uid can only be the volume's user".into());
+        }
 
         let _busy = self.claim(name)?;
         if self.active(name)? {
@@ -287,16 +291,37 @@ impl Volumes {
             // Docker does not unmount what never mounted, so nothing else
             // would remove the volume.
             if let Some(dir) = mnt.parent() {
-                if let Err(e) = fs::remove_dir_all(dir) {
-                    eprintln!("cannot remove {}: {e}", dir.display());
+                if let Err(e) = self.discard(dir) {
+                    eprintln!("{e}");
                 }
             }
         })?;
         Ok(mnt)
     }
 
+    /// How long an unmount may take.
+    fn patience(&self) -> Duration {
+        Duration::from_secs(self.opt.unmount_timeout.into())
+    }
+
+    /// Delete a volume's directory, but never anything in CephFS.
+    fn discard(&self, dir: &Path) -> Fallible<()> {
+        fuse::unmount(&dir.join("mnt"), self.patience())?;
+        match delete::tree(dir) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(context(format!("cannot delete {}", dir.display()))(e)),
+            _ => Ok(()),
+        }
+    }
+
     fn start(&self, name: &str, mnt: &Path, timeout: Duration) -> Fallible<()> {
         let opts = options(mnt.with_file_name("options"))?;
+        let fuse = is_set(&opts, "fuse");
+        let placeholder = if fuse { mnt.with_file_name("broker") } else { mnt.to_path_buf() };
+        if fuse {
+            // One may be left if its broker died.
+            fuse::unmount(mnt, self.patience())?;
+            mkdir(&placeholder, 0o700)?;
+        }
         let share = config::share(&self.opt.config, &opts["share"])?;
         let user = look_up(&opts["user"])?;
         let run_as = look_up(&self.opt.broker_user)?;
@@ -327,9 +352,10 @@ impl Volumes {
             "--property=TimeoutStopSec=330".into(),
             format!("--property=MemoryMax={}", self.opt.memory_max),
             "--property=LimitNOFILE=524288".into(),
-            format!("--property=ReadWritePaths={} {}", mnt.display(), report.display()),
+            format!("--property=ReadWritePaths={} {}", placeholder.display(), report.display()),
         ];
-        let peer = opts.get("peer_uid").map_or(Ok(0), |v| peer(v))?;
+        // We hand over the mount ourselves.
+        let peer = if fuse { 0 } else { opts.get("peer_uid").map_or(Ok(0), |v| peer(v))? };
         // The last is to give the socket away.
         let chown = if peer == 0 { "" } else { " CAP_CHOWN" };
         args.push(format!("--property=CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_READ_SEARCH{chown}"));
@@ -342,7 +368,7 @@ impl Volumes {
         args.extend(["--".into(), self.opt.broker.display().to_string()]);
         // systemd would expand ${NAME}.
         let mut arg = |option: &str, value: &str| args.push(format!("--{option}={}", value.replace('$', "$$")));
-        arg("placeholder", &mnt.display().to_string());
+        arg("placeholder", &placeholder.display().to_string());
         arg("report", &report.display().to_string());
         arg("root", &share.path);
         if let Some(path) = opts.get("path") {
@@ -386,9 +412,13 @@ impl Volumes {
         for (key, option) in
             [("read_only", "--read-only"), ("nosuid", "--nosuid"), ("nodev", "--nodev"), ("noexec", "--noexec")]
         {
-            if is_set(&opts, key) {
+            // A real mount has the last three itself, and need not hide anything.
+            if is_set(&opts, key) && (!fuse || key == "read_only") {
                 args.push(option.into());
             }
+        }
+        if fuse {
+            args.push("--fuse".into());
         }
 
         if is_set(&opts, "report") {
@@ -399,7 +429,13 @@ impl Volumes {
         systemctl(&["reset-failed", &unit])?;
         let out = systemd("systemd-run", &args)?;
         if out.status.success() {
-            return Ok(());
+            if !fuse {
+                return Ok(());
+            }
+            let flags = fuse::Flags { read_only: is_set(&opts, "read_only"), noexec: is_set(&opts, "noexec") };
+            return fuse::mount(name, mnt, &placeholder, flags).inspect_err(|_| {
+                let _ = systemctl(&["stop", "--no-block", &unit]);
+            });
         }
         let status = systemctl(&["show", "--property=StatusText", "--value", &unit])?;
         let reason = String::from_utf8_lossy(&status.stdout).trim().to_string();
@@ -445,7 +481,10 @@ impl Volumes {
             return self.remove(name);
         }
         let _busy = self.claim(name)?;
+        // First, so that nothing is left on its way to the broker.
+        let unmounted = fuse::unmount(&dir.join("mnt"), self.patience());
         systemctl(&["stop", "--no-block", &unit(name)])?;
+        unmounted.map_err(|why| format!("CephFS volume {name}: {why}"))?;
         let report = dir.join("report");
         if !report.exists() {
             // Never mounted.
@@ -457,8 +496,12 @@ impl Volumes {
     pub fn remove(&self, name: &str) -> Fallible<()> {
         let dir = self.dir(name)?;
         let _busy = self.claim(name)?;
+        let unmounted = fuse::unmount(&dir.join("mnt"), self.patience());
         // Docker must not wait for a slow Ceph to say goodbye.
         systemctl(&["stop", "--no-block", &unit(name)])?;
+        if let Err(e) = unmounted {
+            eprintln!("volume {name}: {e}");
+        }
         // Except that the job's end hangs on it. Docker reports that only once
         // we are done here.
         match fs::read(dir.join("scratch")) {
@@ -477,10 +520,7 @@ impl Volumes {
         }
         // One that crashed would stay in systemd's list.
         systemctl(&["reset-failed", &unit(name)])?;
-        match fs::remove_dir_all(&dir) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(context(dir.display())(e)),
-            _ => Ok(()),
-        }
+        self.discard(&dir)
     }
 }
 

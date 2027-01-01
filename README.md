@@ -66,6 +66,7 @@ docker run --runtime io.containerd.kata.v2 --mount \
 | `peer_uid` | User, or its number, that `virtiofsd-ceph` runs as, if not root; [see below](#without-root). |
 | `htcondor` | `true` to have HTCondor run the job again if CephFS failed under it; [see below](#when-cephfs-fails-under-a-job). |
 | `report` | `true` to have `Unmount` fail if CephFS failed; for programs that call the plugin themselves; [see below](#use-the-plugin-without-docker). |
+| `fuse` | `true` to mount CephFS on the host itself, for jobs that do not run in a virtual machine; [see below](#on-the-host-without-a-virtual-machine). |
 
 The user must be allowed to pass through each directory above `path`, and no part of `path` may be a symbolic link. If the directory is missing or out of reach, the container does not start.
 
@@ -205,6 +206,19 @@ With `report=true`, it learns whether the job's data can be trusted:
 - The broker waits for the guest without a time limit, so always end with `Unmount` and `Remove`, even if the virtual machine did not start.
 
 Allow more than 45 seconds for the answer. Docker does not pass it on, so do not use `report` with Docker.
+
+### On the host, without a virtual machine
+
+With `fuse=true`, the plugin mounts CephFS on the host itself, for a job that runs there in a mount namespace of its own. The broker serves it through `/dev/fuse`. As before, it holds the key, and does everything as the job's user.
+
+- `Mountpoint` is the mount. Only root can reach it. Bind-mount it into the job's namespace. It serves root and the job's user, and nobody else.
+- It is always mounted `nosuid` and `nodev`. `read_only`, `noexec`, `path` and `show` work as above. `peer_uid` can only be the volume's user.
+- With `report=true`, call `Unmount` once all of the job's processes have ended. If the mount is still used anywhere 5 seconds later, that is a failure, and whoever uses it gets errors from then on.
+- Every mount namespace on the host must receive unmounts from it: "slave" or "shared" propagation, as with `unshare --propagation slave`. A private one that was made while the volume was mounted keeps it in use.
+- While Ceph does not answer, a process that uses the mount waits. Once it is killed, it ends within about 30 seconds.
+- Never delete anything in `/run/kata-cephfs/volumes` by hand: what looks like a directory there can be a user's CephFS directory. The plugin itself deletes nothing in a mount.
+
+Docker containers that are not virtual machines can use such a volume, too.
 
 ## Use without Docker's plugin
 

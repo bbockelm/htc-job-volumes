@@ -477,7 +477,183 @@ def test_broker_leaves_with_its_vm():
     wait("volume gone", lambda: gone("v4"))
 
 
+def in_job(mnt, *cmd, uid="1001", flags=(), **kw):
+    """Run a program as HTCondor would: as the job's user, in a mount namespace of its own."""
+    script = 'mkdir -p /cephfs && mount --bind "$0" /cephfs && exec setpriv --reuid=$1 --regid=$1 --groups=$1,2000 -- "${@:2}"'
+    args = ["unshare", "-m", "--propagation", "slave", "bash", "-c", script, mnt, uid, *cmd]
+    return subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **kw)
+
+
+def finish(p, ok=True):
+    out = p.communicate(timeout=120)[0]
+    assert ok is None or (p.returncode == 0) == ok, (p.returncode, out)
+    return out
+
+
+def fuse(name, **opts):
+    opts = {"share": "SHARED", "user": "alice", "report": "true", "fuse": "true", **opts}
+    for method in ("Create", "Mount"):
+        said = ask(method, name, **opts)
+        assert said == "", said + "\n" + run("journalctl", "-n", "30", "--no-pager", "-o", "cat", ok=None)
+    return f"{STATE}/{name}/mnt"
+
+
+def mounts(name):
+    return [l.split() for l in open("/proc/self/mountinfo") if f"{STATE}/{name}/" in l]
+
+
+def end(name):
+    said = ask("Unmount", name)
+    assert not mounts(name), "still mounted"
+    assert ask("Remove", name) == ""
+    wait("volume gone", lambda: gone(name))
+    return said
+
+
+def test_fuse_mount():
+    mnt = fuse("f1", peer_uid="1001")
+    (line,) = mounts("f1")
+    assert {"nosuid", "nodev"} <= set(line[5].split(",")) and "noexec" not in line[5], line
+    print(finish(in_job(mnt, "python3", "-B", "/dev-scripts/fuse_test.py", "/cephfs")), end="")
+    # Root is no more than the job's user, and others are nobody.
+    assert "Permission denied" in run("ls", f"{mnt}/bob", ok=False)
+    assert "alice" in finish(in_job(mnt, "ls", "/cephfs"))
+    assert "Permission denied" in finish(in_job(mnt, "ls", "/cephfs", uid="1002"), ok=False)
+    assert end("f1") == ""
+    log = run("journalctl", "-u", "cephfs-volume-f1.service", "-o", "cat", "--no-pager")
+    assert "trusted" not in log, log
+
+
+def test_fuse_mount_options():
+    mnt = fuse("f2", path="alice", read_only="true", noexec="true")
+    (line,) = mounts("f2")
+    assert {"ro", "noexec"} <= set(line[5].split(",")), line
+    assert "Permission denied" in finish(in_job(mnt, "/cephfs/fuse/script"), ok=False)
+    assert "Read-only" in finish(in_job(mnt, "touch", "/cephfs/x"), ok=False)
+    assert end("f2") == ""
+    mnt = fuse("f3", share="PROJECTS", show="user+group")
+    assert finish(in_job(mnt, "ls", "/cephfs")).split() == ["hers", "ours"]
+    assert end("f3") == ""
+    assert "can only be the volume's user" in ask("Create", "f4", share="SHARED", user="alice", fuse="true", peer_uid="1002")
+
+
+def test_fuse_data_is_written_at_the_end():
+    mnt = fuse("g1")
+    # Changed through a mapping, and by a file that nobody closes.
+    code = ("import mmap, os\nf = open('/cephfs/alice/mapped', 'w+b'); f.truncate(3 << 20); m = mmap.mmap(f.fileno(), 0)\n"
+            "m[:] = b'm' * (3 << 20); g = open('/cephfs/alice/plain', 'wb', 0); g.write(b'p' * 999); os._exit(0)")
+    finish(in_job(mnt, "python3", "-c", code))
+    assert end("g1") == ""
+    mnt = fuse("g2")
+    assert open(f"{mnt}/alice/mapped", "rb").read() == b"m" * (3 << 20)
+    assert open(f"{mnt}/alice/plain", "rb").read() == b"p" * 999
+    assert end("g2") == ""
+
+
+def test_fuse_cleanup_never_deletes_files():
+    for name, hold in (("k1", False), ("k2", True), ("k3", "dead")):
+        mnt = fuse(name, report="false")
+        with open(f"{mnt}/alice/precious", "w") as f:
+            f.write("keep")
+        job = in_job(mnt, "sleep", "100", cwd=mnt) if hold is True else None
+        time.sleep(0.3)
+        if hold == "dead":
+            os.kill(int(run("systemctl", "show", "-P", "MainPID", f"cephfs-volume-{name}.service")), 9)
+            wait("death", lambda: state(name) == "failed")
+        assert ask("Remove", name) == ""
+        wait("volume gone", lambda: gone(name) or state(name) == "failed")
+        if job:
+            job.kill()
+        mnt = fuse("k4")
+        assert open(f"{mnt}/alice/precious").read() == "keep"
+        assert end("k4") == ""
+
+
+def test_cleanup_stops_at_any_mount():
+    os.makedirs("/run/precious/deep", exist_ok=True)
+    open("/run/precious/deep/file", "w").close()
+    for name, where in (("n1", "mnt/sub"), ("n2", "mnt/a/b"), ("n3", "other")):
+        assert ask("Create", name, share="SHARED", user="alice") == ""
+        at = f"{STATE}/{name}/{where}"
+        os.makedirs(at)
+        # From the same filesystem, so its device number gives nothing away.
+        run("mount", "--bind", "/run/precious", at)
+        assert os.stat(at).st_dev == os.stat(STATE).st_dev
+        said = ask("Remove", name)
+        assert "cannot delete" in said, said
+        assert os.path.exists("/run/precious/deep/file") and os.path.exists(f"{STATE}/{name}/options")
+        run("umount", at)
+        assert ask("Remove", name) == "" and gone(name)
+
+
+def test_fuse_failures_are_reported():
+    # Still in use by a job's process.
+    mnt = fuse("x1")
+    job = in_job(mnt, "sh", "-c", "exec 3>/cephfs/alice/held; echo; while echo more >&3; do sleep 0.1; done; sleep 100")
+    job.stdout.readline()
+    start = time.time()
+    assert ask("Unmount", "x1") == "CephFS volume x1: it was still in use"
+    assert 4 < time.time() - start < 10
+    # It is cut off, and can be killed.
+    wait("cut off", lambda: run("ps", "-o", "args=", "-p", str(job.pid)).endswith("sleep 100"), 2)
+    job.kill()
+    assert end("x1") == "CephFS volume x1: it was still in use"
+    # Another volume's job must not keep this one in use.
+    mnt, other = fuse("x2"), fuse("x3")
+    bystander = in_job(other, "sleep", "100")
+    time.sleep(0.5)
+    run("docker", "run", "-d", "--name", "bystander", IMAGE, "sleep", "100")
+    assert end("x2") == ""
+    bystander.kill()
+    bystander.wait()
+    run("docker", "rm", "-f", "bystander")
+    assert end("x3") == ""
+    # The broker dies: errors, not hangs.
+    mnt = fuse("x4")
+    job = in_job(mnt, "sh", "-c", "echo; while ls /cephfs >/dev/null; do sleep 0.1; done")
+    job.stdout.readline()
+    os.kill(int(run("systemctl", "show", "-P", "MainPID", "cephfs-volume-x4.service")), 9)
+    said = finish(job)
+    # The second is for a request that was under way.
+    assert "not connected" in said or "connection abort" in said, said
+    assert end("x4") == "CephFS volume x4: its broker died"
+
+
+def test_fuse_process_can_be_killed_while_ceph_is_gone():
+    mnt = fuse("y1")
+    job = in_job(mnt, "sh", "-c", "echo; read go; exec ls -l /cephfs/project /cephfs/bob-open", stdin=subprocess.PIPE)
+    job.stdout.readline()
+    many = [in_job(mnt, "sh", "-c", "echo; read go; exec stat /cephfs/odd*", stdin=subprocess.PIPE) for _ in range(30)]
+    [p.stdout.readline() for p in many]
+    with unreachable():
+        for p in [job, *many]:
+            p.stdin.write("go\n")
+            p.stdin.flush()
+        time.sleep(6)
+        assert job.poll() is None, "it should be waiting for Ceph"
+        start = time.time()
+        for p in [job, *many]:
+            p.kill()
+        assert all(p.wait(60) for p in [job, *many])
+        took = time.time() - start
+        assert took < 45, took
+        print("  killed after", round(took), "s; threads:", run("systemctl", "show", "-P", "TasksCurrent", "cephfs-volume-y1.service"))
+    assert "alice" in finish(in_job(mnt, "ls", "/cephfs"))
+    assert end("y1") == ""
+
+
+def test_fuse_with_docker():
+    create("c1", "z1", "share=SHARED", "user=alice", "fuse=true", "path=alice")
+    run("docker", "start", "c1")
+    assert "keep" in run("docker", "exec", "--user", "1001:1001", "c1", "cat", "/data/precious")
+    run("docker", "rm", "-f", "c1")
+    wait("volume gone", lambda: gone("z1"))
+    assert not mounts("z1")
+
+
 wait("systemd", lambda: run("systemctl", "is-active", "docker", ok=None) == "active", 60)
+# As on a real host, where systemd does this at boot.
+run("mount", "--make-rshared", "/")
 run("rpm", "-i", "/tmp/kata-cephfs.rpm")
 run("groupadd", "-g", "2000", "project")
 for name, uid in (("alice", "1001"), ("bob", "1002")):
@@ -492,7 +668,7 @@ with open(CONF, "a") as f:
 run("systemctl", "enable", "--now", "cephfs-volume-plugin.socket")
 run("docker", "pull", "-q", IMAGE)
 for name, test in list(globals().items()):
-    if name.startswith("test_"):
+    if name.startswith("test_") and os.environ.get("ONLY", "") in name:
         test()
         print("ok", name, flush=True)
 run("systemctl", "restart", "docker")

@@ -4,6 +4,8 @@
 //! upgraded while containers run.
 
 mod config;
+mod delete;
+mod fuse;
 mod htcondor;
 mod volume;
 

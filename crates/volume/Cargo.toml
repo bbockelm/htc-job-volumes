@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+cephfs-proto = { path = "../proto" }
 clap.workspace = true
 libc.workspace = true
 serde.workspace = true

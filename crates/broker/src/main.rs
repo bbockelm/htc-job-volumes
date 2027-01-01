@@ -5,6 +5,7 @@
 
 mod ceph;
 mod confine;
+mod fuse;
 mod outcome;
 mod serve;
 
@@ -29,11 +30,15 @@ const LEAVE_TIMEOUT: i32 = 5;
 type Fallible<T> = Result<T, String>;
 
 #[derive(Parser)]
-#[command(version, about = "Serve one job's CephFS directory to virtiofsd-ceph")]
+#[command(version, about = "Serve one job's CephFS directory to virtiofsd-ceph, or as a FUSE filesystem")]
 struct Opt {
     /// Placeholder directory; the socket is created inside it
     #[arg(long)]
     placeholder: PathBuf,
+    /// Serve a FUSE filesystem on this host: whoever connects to the socket hands
+    /// over the open /dev/fuse that they mounted
+    #[arg(long, conflicts_with = "peer_uid")]
+    fuse: bool,
     /// User ID every operation runs as
     #[arg(long)]
     uid: u32,
@@ -58,7 +63,8 @@ struct Opt {
     /// or else what went wrong
     #[arg(long)]
     report: Option<PathBuf>,
-    /// Report a failure if told to stop while the router is still connected
+    /// Report a failure if told to stop while the router is still connected, or
+    /// the FUSE filesystem still mounted
     #[arg(long)]
     must_be_unused: bool,
     /// Refuse all changes
@@ -102,6 +108,11 @@ struct Opt {
     /// Seconds to wait for the router before giving up; 0 waits forever
     #[arg(long, default_value_t = 600)]
     connect_timeout: u64,
+
+    /// With --fuse: seconds after which a process that got a signal, such as
+    /// SIGKILL, no longer waits for Ceph to answer
+    #[arg(long, default_value_t = 30)]
+    interrupt_timeout: u64,
 
     /// Requests served at once
     #[arg(long, default_value_t = 16)]
@@ -328,6 +339,56 @@ fn lane(broker: &serve::Broker, sock: &OwnedFd, buf: serve::Buf) {
     }
 }
 
+struct Lanes {
+    socks: Vec<Arc<OwnedFd>>,
+    threads: Vec<thread::JoinHandle<()>>,
+}
+
+/// Who gets the directory.
+enum Server {
+    Router(Lanes),
+    Fuse(Arc<fuse::Session>),
+}
+
+/// Give the router its lanes, and serve them.
+fn greet(control: &OwnedFd, opt: &Opt, broker: &Arc<serve::Broker>) -> Fallible<Lanes> {
+    let io = |e: Error| e.to_string();
+    let (mut ours, mut theirs, mut bufs) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..opt.lanes {
+        let (a, b) = sock::pair().map_err(io)?;
+        let (memfd, buf) = shared(LANE_BUF).map_err(io)?;
+        ours.push(Arc::new(a));
+        bufs.push(buf);
+        theirs.extend([b, memfd]);
+    }
+    let hello = Hello {
+        version: VERSION,
+        lanes: opt.lanes as u32,
+        cache_timeout_ms: opt.cache_timeout_ms,
+        direct_io: opt.direct_io,
+        gid: opt.gid,
+        groups: opt.groups.clone(),
+    };
+    let fds: Vec<_> = theirs.iter().map(AsRawFd::as_raw_fd).collect();
+    sock::send(control, &hello, &fds).map_err(io)?;
+    drop(theirs);
+
+    let threads = ours
+        .iter()
+        .zip(bufs)
+        .map(|(sock, buf)| {
+            let (broker, sock, buf) = (broker.clone(), sock.clone(), serve::Buf(buf));
+            thread::spawn(move || {
+                lane(&broker, &sock, buf);
+                // Others hold this socket too, so dropping it is not enough to
+                // tell the router that the lane is gone.
+                unsafe { libc::shutdown(sock.as_raw_fd(), libc::SHUT_RDWR) };
+            })
+        })
+        .collect();
+    Ok(Lanes { socks: ours, threads })
+}
+
 fn run(opt: Opt) -> Fallible<()> {
     if opt.uid == 0 || opt.gid == 0 || opt.groups.contains(&0) {
         return Err("refusing to serve files as root".into());
@@ -414,7 +475,7 @@ fn run(opt: Opt) -> Fallible<()> {
     notify("READY=1");
 
     let timeout = (opt.connect_timeout > 0).then(|| Duration::from_secs(opt.connect_timeout));
-    let control = match accept(&listener, &signals, opt.peer_uid, timeout) {
+    let mut control = match accept(&listener, &signals, opt.peer_uid, timeout) {
         Ok(Some(control)) => control,
         Ok(None) => {
             // Never used.
@@ -429,51 +490,42 @@ fn run(opt: Opt) -> Fallible<()> {
     // One router per broker.
     drop(listener);
 
-    let (mut ours, mut theirs, mut bufs) = (Vec::new(), Vec::new(), Vec::new());
-    for _ in 0..opt.lanes {
-        let (a, b) = sock::pair().map_err(io)?;
-        let (memfd, buf) = shared(LANE_BUF).map_err(io)?;
-        ours.push(Arc::new(a));
-        bufs.push(buf);
-        theirs.extend([b, memfd]);
-    }
-    let hello = Hello {
-        version: VERSION,
-        lanes: opt.lanes as u32,
-        cache_timeout_ms: opt.cache_timeout_ms,
-        direct_io: opt.direct_io,
-        gid: opt.gid,
-        groups: opt.groups.clone(),
+    let server = if opt.fuse {
+        let (ours, ended) = sock::pair().map_err(io)?;
+        let (_, mut fds) = sock::recv::<u32>(&control, &mut vec![0; MAX_MSG], true)
+            .map_err(io)?
+            .ok_or("nobody handed over /dev/fuse")?;
+        let (Some(fd), None) = (fds.pop(), fds.pop()) else { return Err("expected one file descriptor".into()) };
+        let set = fuse::Settings {
+            uid: opt.uid,
+            valid: Duration::from_millis(opt.cache_timeout_ms.into()),
+            direct_io: opt.direct_io,
+            patience: Duration::from_secs(opt.interrupt_timeout),
+        };
+        let session = fuse::Session::start(fd, broker.clone(), set, opt.lanes, ended).map_err(io)?;
+        // From here on, the end of the mount counts, and not that of the caller.
+        control = ours;
+        Server::Fuse(session)
+    } else {
+        Server::Router(greet(&control, &opt, &broker)?)
     };
-    let fds: Vec<_> = theirs.iter().map(AsRawFd::as_raw_fd).collect();
-    sock::send(&control, &hello, &fds).map_err(io)?;
-    drop(theirs);
-
-    let threads: Vec<_> = ours
-        .iter()
-        .zip(bufs)
-        .map(|(sock, buf)| {
-            let (broker, sock, buf) = (broker.clone(), sock.clone(), serve::Buf(buf));
-            thread::spawn(move || {
-                lane(&broker, &sock, buf);
-                // Others hold this socket too, so dropping it is not enough to
-                // tell the router that the lane is gone.
-                unsafe { libc::shutdown(sock.as_raw_fd(), libc::SHUT_RDWR) };
-            })
-        })
-        .collect();
 
     let (stop, stopped) = mpsc::channel::<()>();
     let checker = thread::spawn({
         let broker = broker.clone();
+        let session = if let Server::Fuse(session) = &server { Some(session.clone()) } else { None };
         move || {
             while stopped.recv_timeout(Duration::from_secs(1)) == Err(mpsc::RecvTimeoutError::Timeout) {
                 broker.check_closed_files();
+                if let Some(session) = &session {
+                    session.tick();
+                }
             }
         }
     });
 
-    // The router never writes here, so any event means it has gone.
+    // Nobody ever writes here, so any event means that the router or the mount
+    // has gone.
     let gone = wait(&control, &signals, None).map_err(io)?;
     if !gone && opt.must_be_unused && !leaves(&control, LEAVE_TIMEOUT) {
         // The guest may have more to write, and we are about to stop it.
@@ -481,11 +533,19 @@ fn run(opt: Opt) -> Fallible<()> {
     }
     // systemd is told not to kill us, so nothing else ends a stop that hangs.
     exit_after(opt.stop_timeout, "gave up on writing data back to Ceph", 1);
-    for sock in &ours {
-        unsafe { libc::shutdown(sock.as_raw_fd(), libc::SHUT_RDWR) };
-    }
-    for t in threads {
-        let _ = t.join();
+    match server {
+        Server::Router(lanes) => {
+            for sock in &lanes.socks {
+                unsafe { libc::shutdown(sock.as_raw_fd(), libc::SHUT_RDWR) };
+            }
+            for t in lanes.threads {
+                let _ = t.join();
+            }
+        }
+        Server::Fuse(session) => {
+            session.stop().map_err(io)?;
+            session.join();
+        }
     }
     drop(stop);
     let _ = checker.join();

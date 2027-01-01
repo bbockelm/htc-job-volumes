@@ -8,7 +8,7 @@ set -e
 vm=${2:+$(cd "$2" && pwd)}
 . "$(dirname "$0")/el.sh"
 if [ -z "$vm" ]; then
-	docker exec $id-el python3 /dev-scripts/plugin_test.py
+	docker exec -e ONLY $id-el python3 /dev-scripts/plugin_test.py
 	exit
 fi
 docker cp -L -q "$vm" $id-el:/vm
