@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "cephfs-broker"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "bindgen",
  "cephfs-proto",
@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "cephfs-proto"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "libc",
  "postcard",
@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "cephfs-volume-plugin"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "cephfs-proto",
  "clap",
@@ -1121,7 +1121,7 @@ dependencies = [
 
 [[package]]
 name = "virtiofsd-ceph"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "capng",
  "cephfs-proto",

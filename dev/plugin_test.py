@@ -649,6 +649,13 @@ def test_fuse_with_docker():
     run("docker", "rm", "-f", "c1")
     wait("volume gone", lambda: gone("z1"))
     assert not mounts("z1")
+    write = "echo from docker > /data/alice/$HOSTNAME && cat /data/alice/$HOSTNAME"
+    assert job("z2", "fuse=true", command=write) == (0, None, "from docker\n")
+    crash = lambda: os.kill(int(run("systemctl", "show", "-P", "MainPID", "cephfs-volume-z3.service")), 9)
+    code, found, _ = job("z3", "fuse=true", during=crash, command=write + "; exit 0")
+    assert (code, found) == (0, "CephFS volume z3: its broker died"), found
+    wait("volumes gone", lambda: gone("z2") and gone("z3"))
+    assert not mounts("z2") and not mounts("z3")
 
 
 wait("systemd", lambda: run("systemctl", "is-active", "docker", ok=None) == "active", 60)

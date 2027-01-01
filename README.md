@@ -1,6 +1,6 @@
 # kata-cephfs
 
-CephFS volumes for [Kata Containers](https://katacontainers.io), without a CephFS mount on the host and without giving the guest, or anything the guest talks to, a Ceph key.
+CephFS volumes for [Kata Containers](https://katacontainers.io), without a CephFS mount on the host and without giving the guest, or anything the guest talks to, a Ceph key. They also work for [ordinary containers and other jobs on the host](#on-the-host-without-a-virtual-machine), through FUSE and not the kernel's CephFS client.
 
 This is a prototype. Its tests use a real Ceph cluster and a real QEMU guest, and CI also runs containers under Kata itself, but it has not been used in production.
 
@@ -214,11 +214,12 @@ With `fuse=true`, the plugin mounts CephFS on the host itself, for a job that ru
 - `Mountpoint` is the mount. Only root can reach it. Bind-mount it into the job's namespace. It serves root and the job's user, and nobody else.
 - It is always mounted `nosuid` and `nodev`. `read_only`, `noexec`, `path` and `show` work as above. `peer_uid` can only be the volume's user.
 - With `report=true`, call `Unmount` once all of the job's processes have ended. If the mount is still used anywhere 5 seconds later, that is a failure, and whoever uses it gets errors from then on.
+- End every process that could see the mount, not only the job's process group. Apptainer, for example, leaves a helper in a group of its own. HTCondor ends the job's whole cgroup.
 - Every mount namespace on the host must receive unmounts from it: "slave" or "shared" propagation, as with `unshare --propagation slave`. A private one that was made while the volume was mounted keeps it in use.
 - While Ceph does not answer, a process that uses the mount waits. Once it is killed, it ends within about 30 seconds.
 - Never delete anything in `/run/kata-cephfs/volumes` by hand: what looks like a directory there can be a user's CephFS directory. The plugin itself deletes nothing in a mount.
 
-Docker containers that are not virtual machines can use such a volume, too.
+Ordinary Docker containers can use such a volume, too. Add `volume-opt=fuse=true` to its `--mount` option, or to `DOCKER_VOLUME_DIR_xxx_MOUNT_OPTS` in HTCondor. `htcondor=true` works as it does under Kata. The container shares the host's kernel, so it is not isolated as a virtual machine is.
 
 ## Use without Docker's plugin
 
